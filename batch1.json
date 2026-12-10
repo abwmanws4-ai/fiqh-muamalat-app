@@ -1,0 +1,1 @@
+﻿Get-Clipboard -Raw | Set-Content D:\FiqhMuamalat\batch1.json -Encoding UTF8

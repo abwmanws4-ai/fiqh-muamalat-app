@@ -1,0 +1,98 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "IBM Plex Sans Arabic", "Segoe UI", Tahoma, sans-serif;
+
+  --color-primary: #0f766e;
+  --color-primary-hover: #0d5f59;
+  --color-primary-active: #0a4c47;
+  --color-primary-soft: #e6f7f5;
+
+  --color-secondary: #198b48;
+  --color-secondary-hover: #147339;
+  --color-secondary-active: #105c2e;
+  --color-secondary-soft: #e8f5ed;
+
+  --color-accent: #14b8a6;
+  --color-accent-soft: #99f6e4;
+
+  --color-success: #198b48;
+  --color-error: #d74050;
+  --color-error-soft: #fbeaec;
+  --color-warning: #dce271;
+  --color-warning-soft: #f7f9dc;
+
+  --color-bg: #f4faf9;
+  --color-surface: #ffffff;
+  --color-light-blue: #cce5e2;
+  --color-ink: #123a2e;
+  --color-ink-muted: #4b5d63;
+}
+
+html {
+  direction: rtl;
+  background: var(--color-bg);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+}
+
+/* ============================================================
+   تقرير A4 — CSS الطباعة
+   ============================================================ */
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 10mm;
+  }
+
+  html, body {
+    background: #fff !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  body * {
+    visibility: hidden !important;
+  }
+
+  .print-area,
+  .print-area * {
+    visibility: visible !important;
+  }
+
+  .print-area {
+    position: fixed !important;
+    top: 0 !important;
+    left: 0 !important;
+    right: 0 !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #fff !important;
+    box-shadow: none !important;
+    border-radius: 0 !important;
+    z-index: 99999 !important;
+  }
+
+  .no-print,
+  .no-print * {
+    display: none !important;
+    visibility: hidden !important;
+  }
+
+  header, footer {
+    page-break-inside: avoid !important;
+  }
+
+  table {
+    page-break-inside: auto !important;
+  }
+
+  tr {
+    page-break-inside: avoid !important;
+  }
+
+  thead {
+    display: table-header-group !important;
+  }
+}

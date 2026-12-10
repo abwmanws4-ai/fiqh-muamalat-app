@@ -1,0 +1,8 @@
+node_modules/
+dist/
+_backups/
+*.apk
+.env
+.env.local
+android/app/build/
+android/.gradle/

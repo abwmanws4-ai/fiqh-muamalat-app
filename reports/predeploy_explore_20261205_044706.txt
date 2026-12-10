@@ -1,0 +1,237 @@
+PRE-DEPLOY EXPLORE 20261205_044706  PS 5.1.19041.6456
+
+======================================================================
+0) locate project
+======================================================================
+projDir = D:\FiqhMuamalat
+backup folder exists: D:\FiqhMuamalat-backup ; has .git = True
+live   LastWriteTime = 12/04/2026 01:08:03
+backup LastWriteTime = 10/15/2026 21:23:51
+
+======================================================================
+1) git state (fetch only, no pull/push)
+======================================================================
+fetch exit = 0
+branch   : main
+HEAD     : 217e269
+origin   : 217e269
+--- status -sb ---
+## main...origin/main
+ M src/features/admin/StudentsTab.tsx
+ D "\331\203\331\212\331\201 \331\212\330\252\331\205 \331\203\330\252\330\247\330\250\330\251 \330\247\331\204\330\243\331\203\331\210\330\247\330\257 \331\201\331\212 \330\247\331\204\330\250\330\261\331\206\330\247\331\205\330\254 \330\267\330\261\331\212\331\202\330\251 \330\247\331\204\330\252\330\271\330\247\331\205\331\204.txt"
+?? "\330\247\331\204\331\206\330\264\330\261 - \331\203\331\212\331\201 \331\212\330\252\331\205 \331\203\330\252\330\247\330\250\330\251 \330\247\331\204\330\243\331\203\331\210\330\247\330\257 \331\201\331\212 \330\247\331\204\330\250\330\261\331\206\330\247\331\205\330\254 \330\267\330\261\331\212\331\202\330\251 \330\247\331\204\330\252\330\271\330\247\331\205\331\204.txt"
+--- ahead of origin/main (unpushed commits) ---
+
+--- behind origin/main ---
+
+--- last 8 commits ---
+217e269 2026-12-05 04:34 Add send-notes button in grading and teacher change-password
+b3833b9 2026-12-04 01:07 Keep lessons expanded until saved
+7ea7785 2026-12-04 00:29 Add Google Drive links support for materials
+d29c934 2026-12-03 22:15 jwpdp
+a4cce61 2026-12-03 22:14 Fix student password change without Edge Function
+28b545a 2026-12-03 04:01 deploy: 2026-12-03 04:01
+a57c064 2026-12-01 22:34 mobile-responsive-practice-exams
+8f02fe1 2026-12-01 22:01 fix-makeup-duplicate-banner-and-violation-cap
+--- uncommitted diffstat ---
+ src/features/admin/StudentsTab.tsx                 | 119 +++++++++++++++++++++
+ ...04\330\252\330\271\330\247\331\205\331\204.txt" |   4 -
+ 2 files changed, 119 insertions(+), 4 deletions(-)
+--- untracked (not ignored) ---
+"\330\247\331\204\331\206\330\264\330\261 - \331\203\331\212\331\201 \331\212\330\252\331\205 \331\203\330\252\330\247\330\250\330\251 \330\247\331\204\330\243\331\203\331\210\330\247\330\257 \331\201\331\212 \330\247\331\204\330\250\330\261\331\206\330\247\331\205\330\254 \330\267\330\261\331\212\331\202\330\251 \330\247\331\204\330\252\330\271\330\247\331\205\331\204.txt"
+
+======================================================================
+2) deploy files
+======================================================================
+--- D:\FiqhMuamalat\Deploy.ps1 (29 lines) ---
+1: $ErrorActionPreference = "Stop"
+2: Set-Location "D:\FiqhMuamalat"
+3: 
+4: Write-Host "=== 1/3 جاري البناء (npm run build) ===" -ForegroundColor Yellow
+5: npm run build
+6: if ($LASTEXITCODE -ne 0) {
+7:   Write-Host "فشل البناء! تم إيقاف النشر." -ForegroundColor Red
+8:   exit 1
+9: }
+10: 
+11: Write-Host "=== 2/3 فحص التغييرات ===" -ForegroundColor Cyan
+12: $changes = git status --porcelain
+13: if ([string]::IsNullOrWhiteSpace($changes)) {
+14:   Write-Host "لا توجد تغييرات جديدة للرفع." -ForegroundColor Green
+15:   exit 0
+16: }
+17: 
+18: Write-Host "=== 3/3 الرفع والنشر إلى GitHub ===" -ForegroundColor Yellow
+19: $msg = "deploy: " + (Get-Date -Format "yyyy-MM-dd HH:mm")
+20: git add -A
+21: git commit -m $msg
+22: git push
+23: 
+24: if ($LASTEXITCODE -eq 0) {
+25:   Write-Host "تم البناء والنشر بنجاح!" -ForegroundColor Green
+26: } else {
+27:   Write-Host "حدث خطأ أثناء الرفع إلى GitHub." -ForegroundColor Red
+28:   exit 1
+29: }
+--- D:\FiqhMuamalat\vercel.json (5 lines) ---
+1: {
+2:   "rewrites": [
+3:     { "source": "/((?!assets/).*)", "destination": "/index.html" }
+4:   ]
+5: }
+--- D:\FiqhMuamalat\.gitignore (34 lines) ---
+1: # Logs
+2: logs
+3: *.log
+4: npm-debug.log*
+5: yarn-debug.log*
+6: yarn-error.log*
+7: pnpm-debug.log*
+8: lerna-debug.log*
+9: 
+10: node_modules
+11: dist
+12: dist-ssr
+13: *.local
+14: 
+15: # Editor directories and files
+16: .vscode/*
+17: !.vscode/extensions.json
+18: .idea
+19: .DS_Store
+20: *.suo
+21: *.ntvs*
+22: *.njsproj
+23: *.sln
+24: *.sw?
+25: 
+26: # متغيرات البيئة السرية
+27: .env
+28: .env.*
+29: !.env.example
+30: 
+31: # QA Lab Local Tool
+32: .qa-lab/
+33: .env*.bak*
+34: _schema_new.sql
+--- D:\FiqhMuamalat\.github\workflows\build-check.yml (19 lines) ---
+1: name: Build Check
+2: 
+3: on:
+4:   push:
+5:     branches: [main]
+6: 
+7: jobs:
+8:   build:
+9:     runs-on: ubuntu-latest
+10:     steps:
+11:       - uses: actions/checkout@v4
+12:       - uses: actions/setup-node@v4
+13:         with:
+14:           node-version: '20'
+15:           cache: 'npm'
+16:       - name: Install dependencies
+17:         run: npm ci
+18:       - name: Build
+19:         run: npm run build
+--- D:\FiqhMuamalat\.github\workflows\supabase-keep-alive.yml (34 lines) ---
+1: name: Supabase Keep-Alive
+2: 
+3: on:
+4:   schedule:
+5:     - cron: '0 9 */3 * *'
+6:   workflow_dispatch:
+7: 
+8: jobs:
+9:   ping-supabase:
+10:     runs-on: ubuntu-latest
+11:     steps:
+12:       - name: Ping Supabase
+13:         run: |
+14:           echo "Pinging Supabase to prevent auto-pause..."
+15: 
+16:           HEALTH_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+17:             "${{ secrets.SUPABASE_URL }}/auth/v1/health" \
+18:             -H "apikey: *** secrets.SUPABASE_ANON_KEY }}")
+19: 
+20:           echo "Health endpoint status: $HEALTH_CODE"
+21: 
+22:           REST_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+23:             "${{ secrets.SUPABASE_URL }}/rest/v1/profiles?select=id&limit=1" \
+24:             -H "apikey: *** secrets.SUPABASE_ANON_KEY }}")
+25: 
+26:           echo "REST endpoint status: $REST_CODE"
+27: 
+28:           if [ -n "$HEALTH_CODE" ] && [ "$HEALTH_CODE" != "000" ]; then
+29:             echo "✅ Supabase responded (activity recorded)"
+30:             exit 0
+31:           else
+32:             echo "❌ No response from Supabase"
+33:             exit 1
+34:           fi
+--- root .bat / .cmd files ---
+Run-FiqhMuamalat.bat | 1187 bytes
+--- D:\FiqhMuamalat\Run-FiqhMuamalat.bat (50 lines) ---
+1: @echo off
+2: title Fiqh Muamalat - Dev Server
+3: 
+4: rem ---------------------------------------------------------
+5: rem  Double-click to start the development server.
+6: rem  Keep this file next to package.json inside the project.
+7: rem  Close this window (or press Ctrl+C) to stop the server.
+8: rem ---------------------------------------------------------
+9: 
+10: cd /d "%~dp0"
+11: 
+12: if not exist "package.json" (
+13:   echo.
+14:   echo [ERROR] package.json was not found next to this file.
+15:   echo Place this file directly inside the project folder.
+16:   echo.
+17:   pause
+18:   exit /b 1
+19: )
+20: 
+... truncated, 30 more lines
+Run-Lab.bat | 919 bytes
+--- D:\FiqhMuamalat\Run-Lab.bat (26 lines) ---
+1: @echo off
+2: chcp 65001 >nul
+3: title المختبر الفاحص - فقه المعاملات
+4: :menu
+5: cls
+6: echo ===================================================
+7: echo       المختبر الفاحص - منصة فقه المعاملات
+8: echo ===================================================
+9: echo [1] أخذ بصمة للنظام السليم (حفظ نقطة استقرار)
+10: echo [2] فحص التعديلات الجديدة (هل النظام آمن؟)
+11: echo [0] خروج
+12: echo ===================================================
+13: set /p choice="اختر الرقم واضغط Enter: "
+14: 
+15: if "%choice%"=="1" (
+16:     powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Lab-Inspector.ps1" -Mode Save
+17:     pause
+18:     goto menu
+19: )
+20: if "%choice%"=="2" (
+... truncated, 6 more lines
+نشر_المنصة.bat | 112 bytes
+--- D:\FiqhMuamalat\نشر_المنصة.bat (5 lines) ---
+1: @echo off
+2: chcp 65001 >nul
+3: powershell -ExecutionPolicy Bypass -File "D:\FiqhMuamalat\Deploy.ps1"
+4: echo.
+5: pause
+
+======================================================================
+3) package.json + tools
+======================================================================
+name = fiqhmuamalat ; version = 0.0.0
+node = v24.15.0
+npm = 11.12.1
+git = git version 2.54.0.windows.1
+vercel = NOT INSTALLED
+dist exists = True
+.vercel link exists = False
+.env* files (names only): .env.example, .env.local, .env.local.bak_20261203_035628
