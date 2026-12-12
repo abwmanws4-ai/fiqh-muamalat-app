@@ -284,6 +284,19 @@ export default function FinalGradesTab() {
                         ))}
                       </tbody>
                     </table>
+
+                    {/* التذييل الرسمي والتوقيع */}
+                    <div style={{ marginTop: '28px', borderTop: `2px solid ${C.blue}`, paddingTop: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end' }}>
+                      <div style={{ fontSize: '13px', color: C.gray, lineHeight: 1.9 }}>
+                        <p style={{ margin: 0 }}><b style={{ color: C.blue }}>مدرس المقرر:</b> {TEACHER}</p>
+                        <p style={{ margin: 0 }}><b style={{ color: C.blue }}>تاريخ الإصدار:</b> {new Date().toLocaleDateString('ar-SA-u-nu-latn', { year: 'numeric', month: 'long', day: 'numeric' })}</p>
+                        <p style={{ margin: 0 }}><b style={{ color: C.blue }}>العام الدراسي:</b> 1448هـ — 2026م</p>
+                      </div>
+                      <div style={{ textAlign: 'center' }}>
+                        <img src="/signature.png" alt="Signature" style={{ height: '60px', marginBottom: '4px', display: 'block', marginInline: 'auto' }} />
+                        <p style={{ margin: 0, fontWeight: 800, color: C.blue, borderTop: `1.5px solid ${C.blue}`, paddingTop: '6px', width: '190px', fontSize: '14px' }}>{TEACHER}</p>
+                      </div>
+                    </div>
                   </>
                 ) : (
                   <>
