@@ -143,22 +143,35 @@ export default function InstitutionalReport({ snapshot, generatedAt, mode }: Pro
       const opts = {
         pixelRatio: 3, quality: 0.98, backgroundColor: '#ffffff', cacheBust: true,
       }
-      // نلغي هامش التوسيط (auto) مؤقتًا كي لا ينتقل إلى الصورة فيزاح التقرير
+      // تحديد الاتجاه تلقائيًا: أفقي (Landscape) عند كثرة الأعمدة أو الأسابيع، وعمودي (Portrait) عند قلتها
+      const thCount = el.querySelectorAll('table thead th').length
+      const weekSpan = Math.abs(to_week - from_week) + 1
+      const isLandscape = thCount >= 9 || weekSpan >= 7
+
+      // نلغي هامش التوسيط (auto) مؤقتًا، ونضبط العرض لمقاس A4 أفقي عند الحاجة
       const prevMargin = el.style.margin
+      const prevWidth = el.style.width
+      const prevMaxWidth = el.style.maxWidth
       el.style.margin = '0'
+      if (isLandscape) {
+        el.style.width = '1123px'
+        el.style.maxWidth = '1123px'
+      }
       let img: string
       try {
         await toJpeg(el, opts) // تسخين: أول استدعاء قد لا يحمّل الخطوط والصور بعد
         img = await toJpeg(el, opts)
       } finally {
         el.style.margin = prevMargin
+        el.style.width = prevWidth
+        el.style.maxWidth = prevMaxWidth
       }
       const probe = new Image()
       probe.src = img
       await probe.decode()
-      const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' })
-      const pageW = 210
-      const pageH = 297
+      const pdf = new jsPDF({ orientation: isLandscape ? 'landscape' : 'portrait', unit: 'mm', format: 'a4' })
+      const pageW = isLandscape ? 297 : 210
+      const pageH = isLandscape ? 210 : 297
       const imgH = (probe.height * pageW) / probe.width
       if (imgH > pageH && imgH <= pageH * 1.12) {
         // زيادة طفيفة: نصغّر قليلًا ليبقى التقرير في صفحة واحدة

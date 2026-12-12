@@ -126,7 +126,16 @@ export default function FinalGradesTab() {
     setGeneratingPdf(true)
     try {
       await document.fonts.ready
-      const imgData = await toPng(reportRef.current, { pixelRatio: 2, backgroundColor: '#ffffff' })
+      const el = reportRef.current
+      const prevMargin = el.style.margin
+      el.style.margin = '0'
+      let imgData: string
+      try {
+        await toPng(el, { pixelRatio: 2, backgroundColor: '#ffffff', cacheBust: true })
+        imgData = await toPng(el, { pixelRatio: 2, backgroundColor: '#ffffff', cacheBust: true })
+      } finally {
+        el.style.margin = prevMargin
+      }
       const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' })
       const pdfWidth = pdf.internal.pageSize.getWidth()
       const pdfHeight = pdf.internal.pageSize.getHeight()
