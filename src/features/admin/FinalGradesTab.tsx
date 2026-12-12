@@ -261,6 +261,7 @@ export default function FinalGradesTab() {
                     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
                       <thead>
                         <tr style={{ background: C.blueSoft, color: C.blue }}>
+                          <th style={{ border: `1px solid ${C.line}`, padding: '8px', width: '36px' }}>م</th>
                           <th style={{ border: `1px solid ${C.line}`, padding: '8px', textAlign: 'right' }}>الطالب</th>
                           <th style={{ border: `1px solid ${C.line}`, padding: '8px' }}>التكاليف (10)</th>
                           <th style={{ border: `1px solid ${C.line}`, padding: '8px' }}>الحضور (10)</th>
@@ -270,8 +271,9 @@ export default function FinalGradesTab() {
                         </tr>
                       </thead>
                       <tbody>
-                        {data.filter(d => !d.is_test).map(d => (
+                        {data.filter(d => !d.is_test).map((d, idx) => (
                           <tr key={d.student_id} style={{ textAlign: 'center' }}>
+                            <td style={{ border: `1px solid ${C.line}`, padding: '6px', fontWeight: 700, color: C.gray }}>{idx + 1}</td>
                             <td style={{ border: `1px solid ${C.line}`, padding: '6px', textAlign: 'right' }}>{d.full_name}</td>
                             <td style={{ border: `1px solid ${C.line}`, padding: '6px' }}>{d.assignments_10.toFixed(1)}</td>
                             <td style={{ border: `1px solid ${C.line}`, padding: '6px' }}>{d.attendance_10.toFixed(1)}</td>
