@@ -12,7 +12,7 @@ const input = 'mt-1 w-full rounded-xl border border-light-blue bg-white p-3 text
 
 type QType = 'mcq' | 'tf' | 'essay_smart' | 'essay_reasoning'
 
-interface Activity { id: string; week_id: string; title: string; release: string }
+interface Activity { id: string; week_id: string; title: string; release: string; open?: boolean }
 interface Week { id: string; number: number; title: string }
 interface Question { id: string; type: QType; text: string; score: number }
 interface Option { id: string; question_id: string; label: string; text: string; position: number }
@@ -75,7 +75,7 @@ export default function SelfTestTab({ onAttemptSaved }: { onAttemptSaved?: () =>
   const load = useCallback(async () => {
     if (!supabase) return
     const [a, w, at, rq] = await Promise.all([
-      supabase.from('activities').select('id,week_id,title,release'),
+      supabase.from('activities').select('id,week_id,title,release,open'),
       supabase.from('weeks').select('id,number,title').order('number'),
       supabase.from('attempts').select('id,activity_id,auto_score,manual_score,status,submitted_at,exported_at'),
       supabase.from('retake_requests').select('id,activity_id,status,reason,created_at').order('created_at', { ascending: false }),
@@ -86,7 +86,12 @@ export default function SelfTestTab({ onAttemptSaved }: { onAttemptSaved?: () =>
       const acts = (a.data ?? []) as Activity[]
       const wks = (w.data ?? []) as Week[]
 
-      const sortedActs = acts.sort((act1, act2) => {
+      const m: Record<string, Attempt> = {}
+      for (const t of (at.data ?? []) as Attempt[]) m[t.activity_id] = t
+      setAttempts(m)
+
+      const visibleActs = acts.filter((act) => act.open === true || Boolean(m[act.id]?.submitted_at))
+      const sortedActs = visibleActs.sort((act1, act2) => {
         const num1 = wks.find(x => x.id === act1.week_id)?.number || 0
         const num2 = wks.find(x => x.id === act2.week_id)?.number || 0
         return num2 - num1
@@ -94,9 +99,6 @@ export default function SelfTestTab({ onAttemptSaved }: { onAttemptSaved?: () =>
 
       setActivities(sortedActs)
       setWeeks(wks)
-      const m: Record<string, Attempt> = {}
-      for (const t of (at.data ?? []) as Attempt[]) m[t.activity_id] = t
-      setAttempts(m)
       const rm: Record<string, RetakeRow> = {}
       for (const r of (rq.data ?? []) as RetakeRow[]) {
         if (!rm[r.activity_id]) rm[r.activity_id] = r

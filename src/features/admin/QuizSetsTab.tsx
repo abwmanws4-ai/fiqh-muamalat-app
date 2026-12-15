@@ -103,6 +103,7 @@ export default function QuizSetsTab() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [importProgress, setImportProgress] = useState<string | null>(null)
   const [mode, setMode] = useState<'list' | 'add'>('list')
   const [editingId, setEditingId] = useState<string | null>(null)
   const [draft, setDraft] = useState<Draft>(emptyDraft())
@@ -130,28 +131,42 @@ export default function QuizSetsTab() {
     const acts = (a.data ?? []) as Activity[]
     setActivities(acts)
     setWeeks((w.data ?? []) as Week[])
-    setSelectedId((prev) => prev || (acts[0]?.id ?? ''))
+    const publishedAct = [...acts]
+      .filter((x) => Boolean(x.published_at))
+      .sort((x, y) => String(y.published_at).localeCompare(String(x.published_at)))[0]
+    setSelectedId((prev) => prev || (publishedAct?.id ?? acts[0]?.id ?? ''))
     setLoading(false)
   }, [])
 
   const loadQuestions = useCallback(async () => {
     if (!supabase || !selectedId) return
-    const [aqRes, qRes, oRes, kRes] = await Promise.all([
-      supabase.from('activity_questions').select('activity_id,question_id,position').eq('activity_id', selectedId).order('position'),
-      supabase.from('questions').select('id,type,text,score'),
-      supabase.from('question_options').select('id,question_id,label,text,position').order('position'),
-      supabase.from('question_keys').select('question_id,correct_option_id,correct_tf,model_answer,grading_criteria,internal_note'),
-    ])
-    if (aqRes.error || qRes.error || oRes.error || kRes.error) { setError('تعذّر تحميل الأسئلة.'); return }
+    const aqRes = await supabase
+      .from('activity_questions')
+      .select('activity_id,question_id,position')
+      .eq('activity_id', selectedId)
+      .order('position')
+    if (aqRes.error) { setError('تعذّر تحميل الأسئلة.'); return }
     const aqList = (aqRes.data ?? []) as AQ[]
-    const ids = new Set(aqList.map((x) => x.question_id))
     setAq(aqList)
-    setQuestions(((qRes.data ?? []) as Question[]).filter((q) => ids.has(q.id)))
+    const qIds = aqList.map((x) => x.question_id)
+    if (qIds.length === 0) {
+      setQuestions([])
+      setOptions({})
+      setKeys({})
+      return
+    }
+    const [qRes, oRes, kRes] = await Promise.all([
+      supabase.from('questions').select('id,type,text,score').in('id', qIds),
+      supabase.from('question_options').select('id,question_id,label,text,position').in('question_id', qIds).order('position'),
+      supabase.from('question_keys').select('question_id,correct_option_id,correct_tf,model_answer,grading_criteria,internal_note').in('question_id', qIds),
+    ])
+    if (qRes.error || oRes.error || kRes.error) { setError('تعذّر تحميل الأسئلة.'); return }
+    setQuestions((qRes.data ?? []) as Question[])
     const om: Record<string, Option[]> = {}
-    for (const o of (oRes.data ?? []) as Option[]) { if (ids.has(o.question_id)) (om[o.question_id] ??= []).push(o) }
+    for (const o of (oRes.data ?? []) as Option[]) { (om[o.question_id] ??= []).push(o) }
     setOptions(om)
     const km: Record<string, Key> = {}
-    for (const k of (kRes.data ?? []) as Key[]) { if (ids.has(k.question_id)) km[k.question_id] = k }
+    for (const k of (kRes.data ?? []) as Key[]) { km[k.question_id] = k }
     setKeys(km)
   }, [selectedId])
 
@@ -319,6 +334,38 @@ export default function QuizSetsTab() {
     } finally { setBusy(false) }
   }
 
+  async function deleteAllActivityQuestions() {
+    if (!supabase || !selectedId) return
+    if (aq.length === 0) {
+      window.alert('لا توجد أسئلة في هذا الدرس لحذفها.')
+      return
+    }
+    const act = activities.find((a) => a.id === selectedId)
+    const ok = window.confirm(
+      `تحذير: هل تريد حذف جميع أسئلة "${act?.title ?? 'الدرس المحدد'}" (${aq.length} سؤالًا) نهائيًا؟\n\nلا يمكن التراجع عن هذه العملية.`
+    )
+    if (!ok) return
+
+    setBusy(true); setError(null); setImportProgress(`⏳ جاري حذف ${aq.length} سؤالًا...`)
+    try {
+      const qIds = aq.map((x) => x.question_id)
+      const { error: aqErr } = await supabase.from('activity_questions').delete().eq('activity_id', selectedId)
+      if (aqErr) throw new Error(aqErr.message)
+
+      const { error: qErr } = await supabase.from('questions').delete().in('id', qIds)
+      if (qErr) throw new Error(qErr.message)
+
+      await loadQuestions()
+      window.alert(`تم حذف جميع أسئلة الدرس (${qIds.length} سؤالًا) بنجاح.`)
+    } catch (err) {
+      setError(`فشل حذف أسئلة الدرس: ${err instanceof Error ? err.message : 'خطأ غير متوقع'}`)
+      await loadQuestions()
+    } finally {
+      setImportProgress(null)
+      setBusy(false)
+    }
+  }
+
   async function deleteQuestion(qid: string) {
     if (!supabase) return
     if (!window.confirm('حذف السؤال؟')) return
@@ -326,6 +373,167 @@ export default function QuizSetsTab() {
     await supabase.from('activity_questions').delete().eq('activity_id', selectedId).eq('question_id', qid)
     await supabase.from('questions').delete().eq('id', qid)
     setBusy(false); await loadQuestions()
+  }
+
+  async function importJsonFile(file: File) {
+    if (!supabase) return
+    type JsonOpt = { label?: string; text?: string; isCorrect?: boolean }
+    type JsonQ = {
+      type?: string
+      text?: string
+      score?: number
+      options?: JsonOpt[]
+      correct_tf?: boolean
+      model_answer?: string
+      grading_criteria?: string
+      internal_note?: string
+    }
+    let list: JsonQ[] = []
+    let lessonNumber: number | null = null
+    let lessonTitle = ''
+    try {
+      const parsed = JSON.parse(await file.text()) as JsonQ[] | { lesson_number?: number; lesson_title?: string; questions?: JsonQ[] }
+      if (Array.isArray(parsed)) {
+        list = parsed
+      } else if (parsed && Array.isArray(parsed.questions)) {
+        list = parsed.questions
+        lessonNumber = typeof parsed.lesson_number === 'number' ? parsed.lesson_number : null
+        lessonTitle = (parsed.lesson_title ?? '').trim()
+      }
+    } catch {
+      setError('ملف JSON غير صالح. تأكد من سلامة الملف.')
+      return
+    }
+    if (list.length === 0) {
+      setError('لم يُعثر على أسئلة داخل ملف JSON.')
+      return
+    }
+
+    // تحديد النشاط المستهدف تلقائيًا بناءً على رقم الدرس في الملف
+    let targetActivityId = selectedId
+    let willCreateActivity = false
+    let targetWeekId: string | null = null
+    let targetLabel = 'النشاط المحدد حاليًا'
+
+    if (lessonNumber !== null) {
+      const { data: wk } = await supabase.from('weeks').select('id').eq('number', lessonNumber).maybeSingle()
+      if (wk) {
+        targetWeekId = (wk as { id: string }).id
+        const { data: existingAct } = await supabase
+          .from('activities')
+          .select('id,title')
+          .eq('week_id', targetWeekId)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle()
+        if (existingAct) {
+          targetActivityId = (existingAct as { id: string; title: string }).id
+          targetLabel = `الأسبوع ${lessonNumber}: ${(existingAct as { title: string }).title}`
+        } else {
+          willCreateActivity = true
+          targetLabel = `إنشاء نشاط جديد للأسبوع ${lessonNumber}${lessonTitle ? `: ${lessonTitle}` : ''}`
+        }
+      }
+    }
+
+    if (!willCreateActivity && !targetActivityId) {
+      setError('اختر نشاطًا أولًا أو تأكد من وجود رقم الأسبوع في ملف JSON.')
+      return
+    }
+
+    const mcqCount = list.filter((q) => q.type === 'mcq').length
+    const tfCount = list.filter((q) => q.type === 'tf').length
+    const essayCount = list.length - mcqCount - tfCount
+    const ok = window.confirm(
+      `استيراد ${list.length} سؤالًا من "${file.name}"؟\n` +
+      `الوجهة: ${targetLabel}\n` +
+      `(اختيار متعدد: ${mcqCount} | صح وخطأ: ${tfCount} | مقالي: ${essayCount})`
+    )
+    if (!ok) return
+
+    setBusy(true); setError(null); setImportProgress(`⏳ جاري التحضير (0 / ${list.length})...`)
+    let imported = 0
+    try {
+      if (willCreateActivity && targetWeekId) {
+        const newTitle = lessonTitle ? `اختبر نفسك — ${lessonTitle}` : `اختبر نفسك — الدرس ${lessonNumber}`
+        const { data: createdAct, error: actErr } = await supabase
+          .from('activities')
+          .insert({ week_id: targetWeekId, title: newTitle, open: false })
+          .select('id')
+          .single()
+        if (actErr || !createdAct) throw new Error(actErr?.message ?? 'فشل إنشاء نشاط الأسبوع تلقائيًا')
+        targetActivityId = (createdAct as { id: string }).id
+      }
+
+      const { data: posRows } = await supabase
+        .from('activity_questions')
+        .select('position')
+        .eq('activity_id', targetActivityId)
+        .order('position', { ascending: false })
+        .limit(1)
+      let nextPos = posRows && posRows.length > 0 ? Number((posRows[0] as { position: number }).position) + 1 : 1
+
+      for (const q of list) {
+        const qType = (q.type ?? 'mcq').trim()
+        const qText = (q.text ?? '').trim()
+        if (!qText) continue
+        const qScore = Number(q.score ?? 1)
+        setImportProgress(`⏳ جاري الاستيراد: ${imported + 1} / ${list.length}`)
+
+        const { data, error: insErr } = await supabase
+          .from('questions')
+          .insert({ type: qType, text: qText, score: qScore })
+          .select('id')
+          .single()
+        if (insErr || !data) throw new Error(insErr?.message ?? 'فشل إدراج سؤال')
+        const qid = (data as { id: string }).id
+
+        const { error: aqErr } = await supabase
+          .from('activity_questions')
+          .insert({ activity_id: targetActivityId, question_id: qid, position: nextPos++ })
+        if (aqErr) throw new Error(aqErr.message)
+
+        const note = q.internal_note ? q.internal_note.trim() : null
+        if (qType === 'mcq') {
+          const opts = q.options ?? []
+          const optRows = opts.map((o, i) => ({
+            question_id: qid,
+            label: (o.label ?? '').trim(),
+            text: (o.text ?? '').trim(),
+            position: i + 1,
+          }))
+          const { data: optData, error: oErr } = await supabase
+            .from('question_options')
+            .insert(optRows)
+            .select('id,position')
+          if (oErr || !optData) throw new Error(oErr?.message ?? 'فشل حفظ خيارات سؤال')
+          const correctIdx = opts.findIndex((o) => Boolean(o.isCorrect))
+          const correctId = (optData as { id: string; position: number }[]).find((o) => o.position === correctIdx + 1)?.id ?? null
+          await supabase.from('question_keys').insert({ question_id: qid, correct_option_id: correctId, internal_note: note })
+        } else if (qType === 'tf') {
+          await supabase.from('question_keys').insert({ question_id: qid, correct_tf: Boolean(q.correct_tf), internal_note: note })
+        } else {
+          await supabase.from('question_keys').insert({
+            question_id: qid,
+            model_answer: q.model_answer ? q.model_answer.trim() : null,
+            grading_criteria: q.grading_criteria ? q.grading_criteria.trim() : null,
+            internal_note: note,
+          })
+        }
+        imported++
+      }
+
+      await loadActivities()
+      setSelectedId(targetActivityId)
+      await loadQuestions()
+      window.alert(`تم استيراد ${imported} سؤالًا بنجاح في (${targetLabel})!`)
+    } catch (err) {
+      setError(`توقّف الاستيراد بعد إدخال ${imported} سؤالًا: ${err instanceof Error ? err.message : 'خطأ غير متوقع'}`)
+      await loadQuestions()
+    } finally {
+      setImportProgress(null)
+      setBusy(false)
+    }
   }
 
   async function move(qid: string, dir: -1 | 1, group: AQ[]) {
@@ -488,13 +696,50 @@ export default function QuizSetsTab() {
               )}
 
               {view === 'questions' && (
-                <button
+                <>
+<button
                   className="ms-auto rounded-xl bg-white px-5 py-2.5 text-base font-semibold text-primary shadow-sm transition hover:bg-primary-soft focus:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-60"
                   onClick={startAdd}
                   disabled={busy}
                 >
                   + سؤال جديد
                 </button>
+            <label
+              className={`cursor-pointer rounded-xl border border-primary bg-white px-4 py-2 text-sm font-semibold text-primary hover:bg-primary-soft ${busy ? 'pointer-events-none opacity-60' : ''}`}
+              title="استيراد بنك أسئلة كامل من ملف JSON (مثل بنك_أسئلة_الدرس11.json)"
+            >
+              {importProgress ?? '📥 استيراد أسئلة (JSON)'}
+              <input
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                disabled={busy}
+                onChange={(e) => {
+                  const f = e.target.files?.[0]
+                  e.target.value = ''
+                  if (f) void importJsonFile(f)
+                }}
+              />
+            </label>
+            <button
+              type="button"
+              disabled={busy || aq.length === 0}
+              onClick={() => void deleteAllActivityQuestions()}
+              className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-sm font-semibold text-red-700 transition hover:bg-red-100 disabled:opacity-50"
+              title="حذف جميع أسئلة هذا الدرس دفعة واحدة"
+            >
+              🗑️ حذف أسئلة الدرس
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void Promise.all([loadActivities(), loadQuestions()])}
+              className="rounded-xl border border-light-blue bg-white px-3 py-2 text-sm font-semibold text-primary transition hover:bg-primary-soft disabled:opacity-50"
+              title="تحديث قائمة الدروس والأسئلة"
+            >
+              🔄 تحديث
+            </button>
+</>
               )}
 
               {view === 'results' && (
