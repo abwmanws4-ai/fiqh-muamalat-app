@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { supabase } from '../../lib/supabase'
-import { loadCache, saveCache } from '../../lib/offlineDb'
+import { clearCache, loadCache, saveCache } from '../../lib/offlineDb'
 import OfflineBanner from '../../components/OfflineBanner'
 import { downloadMaterialOffline, getOfflineFileUrl, getSavedFilesMap, isNativeAndroid, removeOfflineFile, type OfflineFileMeta } from '../../lib/offlineFiles'
 import { card } from '../../components/ui'
@@ -61,112 +61,148 @@ export default function WeekPacksView() {
   const [savedFiles, setSavedFiles] = useState<Record<string, OfflineFileMeta>>(() => getSavedFilesMap())
   const [downloadingId, setDownloadingId] = useState<string | null>(null)
   const [offlineMsg, setOfflineMsg] = useState<string | null>(null)
+  const [refreshing, setRefreshing] = useState(false)
+  const [syncError, setSyncError] = useState<string | null>(null)
 
-  useEffect(() => {
+  const syncData = useCallback(async (forceRefresh = false) => {
     if (!supabase) return
-    let cancelled = false
-    ;(async () => {
-      interface WeekPacksCache {
-        weeks: Week[]
-        lessons: Lesson[]
-        materials: Material[]
-        viewUrls: Record<string, string | null>
-        downloadUrls: Record<string, string | null>
-      }
+    interface WeekPacksCache {
+      weeks: Week[]
+      lessons: Lesson[]
+      materials: Material[]
+      viewUrls: Record<string, string | null>
+      downloadUrls: Record<string, string | null>
+    }
 
-      const cached = await loadCache<WeekPacksCache>('week_packs_v1')
-      if (cached && !cancelled) {
-        setWeeks(cached.data.weeks)
-        setLessons(cached.data.lessons)
-        setMaterials(cached.data.materials)
-        setViewUrls(cached.data.viewUrls)
-        setDownloadUrls(cached.data.downloadUrls)
-        setLastSynced(cached.savedAt)
+    if (forceRefresh) {
+      setRefreshing(true)
+      setSyncError(null)
+      await clearCache('week_packs_v1')
+    }
+
+    const cached = forceRefresh ? null : await loadCache<WeekPacksCache>('week_packs_v1')
+    if (cached) {
+      setWeeks(cached.data.weeks)
+      setLessons(cached.data.lessons)
+      setMaterials(cached.data.materials)
+      setViewUrls(cached.data.viewUrls)
+      setDownloadUrls(cached.data.downloadUrls)
+      setLastSynced(cached.savedAt)
+      setLoading(false)
+    }
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      if (!cached) {
+        setError('أنت غير متصل بالإنترنت ولا توجد دروس محفوظة محليًا بعد. اتصل بالإنترنت مرة واحدة لحفظها.')
         setLoading(false)
+      } else {
+        setSyncError('أنت غير متصل بالإنترنت حاليًا — يتم عرض آخر نسخة محفوظة.')
       }
+      setRefreshing(false)
+      return
+    }
 
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        if (!cached && !cancelled) {
-          setError('أنت غير متصل بالإنترنت ولا توجد دروس محفوظة محليًا بعد. اتصل بالإنترنت مرة واحدة لحفظها.')
+    try {
+      const [w, l, m] = await Promise.all([
+        supabase.from('weeks').select('id,number,title,summary').order('number'),
+        supabase.from('lessons').select('id,week_id,title,body,position').order('position'),
+        supabase.from('materials').select('id,week_id,lesson_id,title,kind,view_path,download_path,url,position').order('position'),
+      ])
+      if (w.error || l.error || m.error) {
+        const msg = w.error?.message || l.error?.message || m.error?.message || 'خطأ غير معروف'
+        if (!cached) {
+          setError('تعذّر تحميل المحتوى: ' + msg)
           setLoading(false)
+        } else {
+          setSyncError('تعذّر تحديث الدروس من الخادم: ' + msg)
         }
+        setRefreshing(false)
         return
       }
 
-      try {
-        const [w, l, m] = await Promise.all([
-          supabase.from('weeks').select('id,number,title,summary').order('number'),
-          supabase.from('lessons').select('id,week_id,title,body,position').order('position'),
-          supabase.from('materials').select('id,week_id,lesson_id,title,kind,view_path,download_path,url,position').order('position'),
-        ])
-        if (cancelled) return
-        if (w.error || l.error || m.error) {
-          if (!cached) {
-            setError('تعذّر تحميل المحتوى.')
-            setLoading(false)
-          }
+      const nextWeeks = (w.data ?? []) as Week[]
+      const nextLessons = (l.data ?? []) as Lesson[]
+      const mats = (m.data ?? []) as Material[]
+      setWeeks(nextWeeks)
+      setLessons(nextLessons)
+      setMaterials(mats)
+      setError(null)
+      setSyncError(null)
+      setLoading(false)
+
+      // حفظ البيانات الأساسية فورًا في الكاش قبل انتظار روابط الملفات
+      const initialView: Record<string, string | null> = { ...(cached?.data.viewUrls ?? {}) }
+      const initialDownload: Record<string, string | null> = { ...(cached?.data.downloadUrls ?? {}) }
+      const earlySync = await saveCache<WeekPacksCache>('week_packs_v1', {
+        weeks: nextWeeks,
+        lessons: nextLessons,
+        materials: mats,
+        viewUrls: initialView,
+        downloadUrls: initialDownload,
+      })
+      setLastSynced(earlySync)
+
+      // توليد الروابط الموقّعة بالتوازي وبشكل آمن لكل ملف على حدة
+      const nextView: Record<string, string | null> = {}
+      const nextDownload: Record<string, string | null> = {}
+
+      await Promise.all(mats.map(async (mat) => {
+        const extUrl = getExternalUrl(mat)
+        if (extUrl) {
+          nextView[mat.id] = extUrl
+          nextDownload[mat.id] = null
           return
         }
-        const nextWeeks = (w.data ?? []) as Week[]
-        const nextLessons = (l.data ?? []) as Lesson[]
-        const mats = (m.data ?? []) as Material[]
-        setWeeks(nextWeeks)
-        setLessons(nextLessons)
-        setMaterials(mats)
-
-        const nextView: Record<string, string | null> = {}
-        const nextDownload: Record<string, string | null> = {}
-
-        for (const mat of mats) {
-          const extUrl = getExternalUrl(mat)
-          if (extUrl) {
-            nextView[mat.id] = extUrl
-            nextDownload[mat.id] = null
-            continue
-          }
-          if (mat.kind === 'link') {
-            nextView[mat.id] = mat.url
-            nextDownload[mat.id] = null
-            continue
-          }
-          const path = mat.view_path ?? mat.download_path
-          if (!path) {
-            nextView[mat.id] = null
-            nextDownload[mat.id] = null
-            continue
-          }
-
-          const { data: viewData } = await supabase.storage.from(BUCKET).createSignedUrl(path, 86400)
-          nextView[mat.id] = viewData?.signedUrl ?? null
-
-          const { data: dlData } = await supabase.storage.from(BUCKET).createSignedUrl(path, 86400, { download: true })
-          nextDownload[mat.id] = dlData?.signedUrl ?? null
+        if (mat.kind === 'link') {
+          nextView[mat.id] = mat.url
+          nextDownload[mat.id] = null
+          return
         }
+        const path = mat.view_path ?? mat.download_path
+        if (!path || !supabase) {
+          nextView[mat.id] = null
+          nextDownload[mat.id] = null
+          return
+        }
+        try {
+          const [viewRes, dlRes] = await Promise.all([
+            supabase.storage.from(BUCKET).createSignedUrl(path, 86400),
+            supabase.storage.from(BUCKET).createSignedUrl(path, 86400, { download: true }),
+          ])
+          nextView[mat.id] = viewRes.data?.signedUrl ?? null
+          nextDownload[mat.id] = dlRes.data?.signedUrl ?? null
+        } catch {
+          nextView[mat.id] = initialView[mat.id] ?? null
+          nextDownload[mat.id] = initialDownload[mat.id] ?? null
+        }
+      }))
 
-        if (cancelled) return
-        setViewUrls(nextView)
-        setDownloadUrls(nextDownload)
-        setError(null)
-        const syncedAt = await saveCache<WeekPacksCache>('week_packs_v1', {
-          weeks: nextWeeks,
-          lessons: nextLessons,
-          materials: mats,
-          viewUrls: nextView,
-          downloadUrls: nextDownload,
-        })
-        if (!cancelled) {
-          setLastSynced(syncedAt)
-          setLoading(false)
-        }
-      } catch {
-        if (!cached && !cancelled) {
-          setError('تعذّر الاتصال بالخادم ولا توجد دروس محفوظة محليًا بعد.')
-          setLoading(false)
-        }
+      setViewUrls(nextView)
+      setDownloadUrls(nextDownload)
+      const syncedAt = await saveCache<WeekPacksCache>('week_packs_v1', {
+        weeks: nextWeeks,
+        lessons: nextLessons,
+        materials: mats,
+        viewUrls: nextView,
+        downloadUrls: nextDownload,
+      })
+      setLastSynced(syncedAt)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'تعذّر الاتصال بالخادم'
+      if (!cached) {
+        setError('تعذّر الاتصال بالخادم ولا توجد دروس محفوظة محليًا بعد.')
+        setLoading(false)
+      } else {
+        setSyncError('تعذّر تحديث الدروس: ' + msg)
       }
-    })()
-    return () => { cancelled = true }
+    } finally {
+      setRefreshing(false)
+    }
   }, [])
+
+  useEffect(() => {
+    void syncData(false)
+  }, [syncData])
 
   async function openViewer(m: Material) {
     const localUrl = await getOfflineFileUrl(m.id)
@@ -216,7 +252,30 @@ export default function WeekPacksView() {
       {offlineMsg && (
         <div className="rounded-xl border border-primary/25 bg-primary-soft px-4 py-2.5 text-sm font-semibold text-primary">{offlineMsg}</div>
       )}
-      <h2 className="text-2xl font-bold text-primary">📚 دروس الأسابيع</h2>
+      {syncError && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning bg-warning/15 px-4 py-2.5 text-sm font-semibold text-ink">
+          <span>⚠️ {syncError}</span>
+          <button
+            type="button"
+            disabled={refreshing}
+            onClick={() => void syncData(true)}
+            className="rounded-lg bg-primary px-3 py-1 text-xs font-semibold text-white hover:bg-primary-hover disabled:opacity-50"
+          >
+            إعادة المحاولة
+          </button>
+        </div>
+      )}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="text-2xl font-bold text-primary">📚 دروس الأسابيع</h2>
+        <button
+          type="button"
+          disabled={refreshing}
+          onClick={() => void syncData(true)}
+          className="rounded-xl border border-primary bg-white px-4 py-2 text-sm font-semibold text-primary shadow-sm transition hover:bg-primary-soft disabled:opacity-50"
+        >
+          {refreshing ? '⏳ جارٍ التحديث...' : '🔄 تحديث الدروس'}
+        </button>
+      </div>
 
       {weeks.map((w) => {
         const wLessons = lessons.filter((l) => l.week_id === w.id)
