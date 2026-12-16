@@ -90,7 +90,7 @@ export default function SelfTestTab({ onAttemptSaved }: { onAttemptSaved?: () =>
       for (const t of (at.data ?? []) as Attempt[]) m[t.activity_id] = t
       setAttempts(m)
 
-      const visibleActs = acts.filter((act) => act.open === true || Boolean(m[act.id]?.submitted_at))
+      const visibleActs = acts.filter((act) => act.open === true || ['submitted', 'graded'].includes(m[act.id]?.status ?? ''))
       const sortedActs = visibleActs.sort((act1, act2) => {
         const num1 = wks.find(x => x.id === act1.week_id)?.number || 0
         const num2 = wks.find(x => x.id === act2.week_id)?.number || 0

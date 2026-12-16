@@ -458,7 +458,7 @@ export default function QuizSetsTab() {
         const newTitle = lessonTitle ? `اختبر نفسك — ${lessonTitle}` : `اختبر نفسك — الدرس ${lessonNumber}`
         const { data: createdAct, error: actErr } = await supabase
           .from('activities')
-          .insert({ week_id: targetWeekId, title: newTitle, open: false })
+          .insert({ week_id: targetWeekId, title: newTitle, open: false, randomize_questions: true })
           .select('id')
           .single()
         if (actErr || !createdAct) throw new Error(actErr?.message ?? 'فشل إنشاء نشاط الأسبوع تلقائيًا')
