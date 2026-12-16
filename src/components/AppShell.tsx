@@ -1,3 +1,4 @@
+import { clearCache } from '../lib/offlineDb'
 import type { ReactNode } from 'react'
 import { useAuth } from '../app/auth-context'
 import ChangeOwnPassword from './ChangeOwnPassword'
@@ -52,6 +53,21 @@ export default function AppShell({ tabs, current, onChange, children }: Props) {
               <div className="text-xs text-ink-muted">{roleLabel}</div>
             </div>
             {profile?.role === 'teacher' && <ChangeOwnPassword />}
+            <button
+              type="button"
+              onClick={async () => {
+                await clearCache('week_packs_v1')
+                if ('caches' in window) {
+                  const keys = await caches.keys()
+                  await Promise.all(keys.map((k) => caches.delete(k)))
+                }
+                window.location.reload()
+              }}
+              title="مسح الكاش وتحديث الدروس والتطبيق"
+              className="rounded-xl border border-primary/40 bg-primary-soft px-3 py-2 text-sm font-semibold text-primary transition hover:bg-primary hover:text-white"
+            >
+              🔄 تحديث
+            </button>
             <button
               type="button"
               onClick={signOut}

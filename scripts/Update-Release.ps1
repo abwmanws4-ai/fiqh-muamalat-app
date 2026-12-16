@@ -34,6 +34,13 @@ Write-Host "  3) مزامنة ورفع التعديلات لبناء الأند�
 Write-Host "==========================================" -ForegroundColor Cyan
 $gitStatus = git status --porcelain
 if (-not [string]::IsNullOrWhiteSpace($gitStatus)) {
+    Write-Host "`nالملفات المعدّلة قبل الرفع:" -ForegroundColor Yellow
+    git status -s
+    $confirm = Read-Host "`nهل تريد اعتماد هذه التعديلات ورفعها؟ (y/n)"
+    if ($confirm -ne 'y' -and $confirm -ne 'Y') {
+        Write-Host "تم إلغاء الرفع بناءً على طلبك." -ForegroundColor Yellow
+        exit 0
+    }
     $msg = Read-Host "اكتب وصفاً مختصراً للتعديل (أو اضغط Enter لاستخدام التاريخ تلقائياً)"
     if ([string]::IsNullOrWhiteSpace($msg)) {
         $msg = "Update release $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
