@@ -160,4 +160,33 @@ describe('Phase 5: offline practice & selftest', () => {
     expect(await loadSection('practice_drafts', 'u1')).toBeNull()
     expect(await loadSection('practice', 'u2')).not.toBeNull()
   })
+
+  it('(و) تصنيف نصوص أندرويد الحرفية: أخطاء DNS/الشبكة وبلا رمز = مؤقت، والقائمة البيضاء = دائم لكل الأنواع الثلاثة', async () => {
+    const { isPermanentServerError, resetMigrationFlagForTests } = await import('./outbox')
+    const dnsErr = new Error('Error: Unable to resolve host "xyz.supabase.co": No address associated with hostname')
+    expect(isPermanentServerError(dnsErr)).toBe(false)
+    expect(isPermanentServerError({ message: 'Failed to fetch' })).toBe(false)
+    expect(isPermanentServerError({ message: 'Network request failed' })).toBe(false)
+    expect(isPermanentServerError({ message: 'Some unknown transport glitch' })).toBe(false)
+
+    expect(isPermanentServerError({ message: 'exam not found' })).toBe(true)
+    expect(isPermanentServerError({ message: 'already_submitted' })).toBe(true)
+    expect(isPermanentServerError({ code: '42501', message: 'new row violates row-level security policy' })).toBe(true)
+
+    // DNS على تسليم اختبر نفسك يُبقيه معلّقًا ولا يعلّمه فشلًا
+    await enqueueOutbox('u1', makeSelfTestAttempt('st-dns'))
+    rpcMock.mockResolvedValueOnce({ error: { message: 'Error: Unable to resolve host "xyz.supabase.co": No address associated with hostname' } })
+    expect(await flushOutbox('u1')).toBe(0)
+    const remDns = await getOutbox('u1')
+    expect(remDns[0].status).toBe('pending')
+
+    // ترحيل عنصر فاشل سابقًا بسبب خطأ DNS إلى pending تلقائيًا دون مسح الإجابات
+    await saveSection('outbox', 'u1', [
+      { ...makeSelfTestAttempt('st-migrated'), status: 'failed', error: 'Error: Unable to resolve host "xyz.supabase.co": No address associated with hostname' },
+    ])
+    resetMigrationFlagForTests()
+    const migrated = await getOutbox('u1')
+    expect(migrated[0].status).toBe('pending')
+    expect(migrated[0].type === 'selftest_attempt' && migrated[0].answers.length).toBe(1)
+  })
 })

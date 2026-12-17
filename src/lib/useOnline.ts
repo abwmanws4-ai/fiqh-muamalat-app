@@ -8,8 +8,29 @@ function emit() {
 }
 
 export function isNetworkError(err: unknown): boolean {
-  const msg = typeof err === 'string' ? err : (err as { message?: string } | null)?.message ?? ''
-  return /failed to fetch|networkerror|load failed|network request failed|fetch/i.test(msg)
+  if (!err) return false
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return true
+  const e = err as { code?: string; name?: string; message?: string; details?: string }
+  // أي خطأ يحمل رمز Postgres/PostgREST يُعدّ استجابة من الخادم لا خطأ شبكة
+  if (typeof e.code === 'string' && (/^[0-9A-Z]{5}$/.test(e.code) || /^PGRST\d+$/i.test(e.code))) {
+    return false
+  }
+  const msg = `${e.name ?? ''} ${e.message ?? ''} ${e.details ?? ''} ${typeof err === 'string' ? err : ''}`.toLowerCase()
+  return (
+    msg.includes('unable to resolve host') ||
+    msg.includes('no address associated') ||
+    msg.includes('unknownhost') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('network request failed') ||
+    msg.includes('networkerror') ||
+    msg.includes('load failed') ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('econn') ||
+    msg.includes('aborterror') ||
+    msg.includes('err_internet') ||
+    msg.includes('err_name_not_resolved')
+  )
 }
 
 export function reportNetworkError(): void {

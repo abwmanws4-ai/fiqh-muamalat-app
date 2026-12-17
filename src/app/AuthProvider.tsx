@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { isAuthRetryableFetchError, type Session } from '@supabase/supabase-js'
 import { supabase } from '../lib/supabase'
 import { forgetProfile, readProfile, rememberProfile, removeStoredSession } from '../lib/offlineAuth'
-import { flushOutbox, getPendingOutboxCount } from '../lib/outbox'
+import { getPendingOutboxCount, scheduleFlushOutbox } from '../lib/outbox'
 import { arabicAuthError } from '../lib/authErrors'
 import type { Profile } from '../types'
 import { AuthContext } from './auth-context'
@@ -171,7 +171,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const activeUid = currentProfile?.id ?? null
   useEffect(() => {
     if (!activeUid) return
-    const runFlush = () => { void flushOutbox(activeUid) }
+    const runFlush = () => { scheduleFlushOutbox(activeUid) }
     runFlush()
     const onVis = () => { if (document.visibilityState === 'visible') runFlush() }
     window.addEventListener('online', runFlush)

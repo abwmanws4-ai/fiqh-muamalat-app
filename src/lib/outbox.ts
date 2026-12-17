@@ -90,6 +90,46 @@ export function isPrimaryKeyDuplicate(err: unknown): boolean {
   return text.includes('pkey') || /\(\s*"?id"?\s*\)\s*=/.test(text)
 }
 
+const PERMANENT_PATTERNS = [
+  'exam not found',
+  'not_allowed',
+  'already_submitted',
+  'already_graded_use_retake_request',
+  'row-level security',
+  'permission denied',
+  'forbidden',
+  'not authenticated',
+  'blocked',
+  'محظور',
+  'ممنوع',
+  'مغلق',
+  'أُغلق',
+  'not open',
+  'not_open',
+  'closed',
+  'allow_replies',
+  'cannot_edit_read_message',
+  'لم يعد الاختبار منشورًا',
+  'غير مصرح لك',
+  'تم تسليم هذا الاختبار مسبقًا',
+  'قام الأستاذ بتصحيح اختبارك',
+]
+
+/**
+ * القائمة البيضاء للأخطاء الدائمة فقط (تُستعمل لكل أنواع الطابور: الرسائل، التعليقات، التسليمات).
+ * أي خطأ بلا رمز Postgres/PostgREST ولا يطابق القائمة البيضاء يُعدّ خطأ شبكة/مؤقتًا.
+ */
+export function isPermanentServerError(err: unknown): boolean {
+  if (!err) return false
+  if (isNetworkError(err)) return false
+  const e = err as { code?: string; message?: string; details?: string }
+  if (typeof e.code === 'string' && (/^[0-9A-Z]{5}$/.test(e.code) || /^PGRST\d+$/i.test(e.code))) {
+    return true
+  }
+  const msg = `${e.message ?? ''} ${e.details ?? ''} ${typeof err === 'string' ? err : ''}`.toLowerCase()
+  return PERMANENT_PATTERNS.some((p) => msg.includes(p))
+}
+
 export function arabicPermanentError(raw: string): string {
   const m = raw.toLowerCase()
   if (m.includes('exam not found')) return 'لم يعد الاختبار منشورًا أو أُغلق.'
@@ -115,9 +155,31 @@ export function sanitizeQuestionsForCache<T extends Record<string, unknown>>(que
   })
 }
 
+/** ترحيل تلقائي: إعادة العناصر التي عُلّمت «فشل» سابقًا بسبب خطأ شبكة إلى «معلّق» دون مسح الإجابات */
+const migratedUsers = new Set<string>()
 async function readUnsafe(userId: string): Promise<OutboxItem[]> {
   const entry = await loadSection<OutboxItem[]>('outbox', userId)
-  return Array.isArray(entry?.data) ? entry.data : []
+  const items = Array.isArray(entry?.data) ? entry.data : []
+  if (!migratedUsers.has(userId) && items.length > 0) {
+    migratedUsers.add(userId)
+    let changed = false
+    const fixed = items.map((item) => {
+      if (item.status === 'failed' && !isPermanentServerError({ message: item.error ?? '' })) {
+        changed = true
+        return { ...item, status: 'pending' as const, error: undefined }
+      }
+      return item
+    })
+    if (changed) {
+      await saveSection<OutboxItem[]>('outbox', userId, fixed)
+      return fixed
+    }
+  }
+  return items
+}
+
+export function resetMigrationFlagForTests(): void {
+  migratedUsers.clear()
 }
 
 async function writeUnsafe(userId: string, items: OutboxItem[]): Promise<void> {
@@ -232,22 +294,23 @@ export async function flushOutbox(userId: string): Promise<number> {
         if (!error || isPrimaryKeyDuplicate(error)) {
           reportNetworkSuccess()
           sentCount++
-        } else if (isNetworkError(error) || !navigator.onLine) {
-          reportNetworkError()
-          stoppedByNetwork = true
-          remaining.push(item)
-        } else {
+        } else if (isPermanentServerError(error)) {
           const msg = arabicPermanentError((error as { message?: string }).message ?? 'تعذّر الإرسال')
           remaining.push({ ...item, status: 'failed', error: msg })
-        }
-      } catch (err) {
-        if (isNetworkError(err) || !navigator.onLine) {
+        } else {
+          // أي خطأ غير مصنّف كدائم يُعدّ مؤقتًا: نوقف التفريغ ونبقي العنصر معلّقًا
           reportNetworkError()
           stoppedByNetwork = true
           remaining.push(item)
-        } else {
+        }
+      } catch (err) {
+        if (isPermanentServerError(err)) {
           const msg = arabicPermanentError(err instanceof Error ? err.message : 'تعذّر الإرسال')
           remaining.push({ ...item, status: 'failed', error: msg })
+        } else {
+          reportNetworkError()
+          stoppedByNetwork = true
+          remaining.push(item)
         }
       }
     }
@@ -255,4 +318,31 @@ export async function flushOutbox(userId: string): Promise<number> {
     await writeUnsafe(userId, remaining)
     return sentCount
   })
+}
+
+// جدولة التفريغ عند عودة الاتصال/الاستئناف: انتظار 3 ثوانٍ ثم إعادة بمهلة متزايدة (3، 6، 12 ث) بحد أقصى 5 محاولات
+const RETRY_DELAYS_MS = [3000, 6000, 12000, 12000, 12000]
+let scheduledTimer: ReturnType<typeof setTimeout> | null = null
+
+export function scheduleFlushOutbox(userId: string): void {
+  if (!userId) return
+  if (scheduledTimer) {
+    clearTimeout(scheduledTimer)
+    scheduledTimer = null
+  }
+  const runAttempt = (attemptIdx: number) => {
+    if (attemptIdx >= RETRY_DELAYS_MS.length) return
+    scheduledTimer = setTimeout(async () => {
+      scheduledTimer = null
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return
+      reportNetworkSuccess()
+      await flushOutbox(userId)
+      const rem = await getOutbox(userId)
+      const hasPending = rem.some((x) => x.status === 'pending')
+      if (hasPending && attemptIdx + 1 < RETRY_DELAYS_MS.length) {
+        runAttempt(attemptIdx + 1)
+      }
+    }, RETRY_DELAYS_MS[attemptIdx])
+  }
+  runAttempt(0)
 }
