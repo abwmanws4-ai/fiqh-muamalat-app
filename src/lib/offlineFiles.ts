@@ -29,6 +29,22 @@ export function toDirectDownloadUrl(rawUrl: string): string {
   return url
 }
 
+/**
+ * روابط التنزيل المحتملة بالترتيب. ملف «مستندات/عروض Google» يُصدَّر بصيغة Office،
+ * أما ملف Word أو PowerPoint المرفوع كما هو فيُنزَّل مباشرة من Drive.
+ */
+export function downloadCandidates(rawUrl: string): string[] {
+  const url = rawUrl.trim()
+  const doc = url.match(/docs\.google\.com\/(document|presentation|spreadsheets)\/(?:u\/\d+\/)?d\/([a-zA-Z0-9_-]{20,})/)
+  if (!doc) return [toDirectDownloadUrl(url)]
+  const [, type, id] = doc
+  const exportUrl =
+    type === 'presentation'
+      ? `https://docs.google.com/presentation/d/${id}/export/pptx`
+      : `https://docs.google.com/${type}/d/${id}/export?format=${type === 'document' ? 'docx' : 'xlsx'}`
+  return [exportUrl, `https://drive.google.com/uc?export=download&id=${id}`]
+}
+
 export function getSavedFilesMap(): Record<string, OfflineFileMeta> {
   try {
     const raw = localStorage.getItem(META_KEY)
@@ -51,11 +67,11 @@ export async function downloadMaterialOffline(
   title: string,
   sourceUrl: string
 ): Promise<OfflineFileMeta | null> {
-  const directUrl = toDirectDownloadUrl(sourceUrl)
+  const candidates = downloadCandidates(sourceUrl)
 
   // على الويندوز/المتصفح: فتح رابط التنزيل المباشر لحفظه في جهاز الطالب
   if (!isNativeAndroid()) {
-    window.open(directUrl, '_blank', 'noopener,noreferrer')
+    window.open(candidates[0], '_blank', 'noopener,noreferrer')
     return null
   }
 
@@ -63,23 +79,25 @@ export async function downloadMaterialOffline(
   const safeId = materialId.replace(/[^a-zA-Z0-9_-]/g, '_')
   const fileName = `materials/${safeId}.pdf`
 
-  const response = await CapacitorHttp.get({
-    url: directUrl,
-    responseType: 'blob',
-  })
-
-  if (response.status < 200 || response.status >= 300 || !response.data) {
-    throw new Error(`فشل تنزيل الملف (${title}) — رمز الحالة: ${response.status}`)
+  let data = ''
+  let problem = ''
+  for (const url of candidates) {
+    const response = await CapacitorHttp.get({ url, responseType: 'blob' })
+    if (response.status < 200 || response.status >= 300 || !response.data) {
+      problem = `فشل تنزيل الملف (${title}) — رمز الحالة: ${response.status}`
+    } else if (/^(PCFET0|PCFkb2|PGh0bW|PEhUTU)/.test(String(response.data))) {
+      // صفحة HTML (تسجيل دخول أو تأكيد) ليست ملف الدرس
+      problem = `الرابط أعاد صفحة ويب لا ملفًا (${title})`
+    } else {
+      data = String(response.data)
+      break
+    }
   }
-
-  // صفحة HTML (مثل صفحة تأكيد Google Drive) ليست ملف الدرس
-  if (/^(PCFET0|PCFkb2|PGh0bW|PEhUTU)/.test(String(response.data))) {
-    throw new Error(`الرابط أعاد صفحة ويب لا ملفًا (${title})`)
-  }
+  if (!data) throw new Error(problem)
 
   const writeRes = await Filesystem.writeFile({
     path: fileName,
-    data: String(response.data),
+    data,
     directory: Directory.Data,
     recursive: true,
   })
