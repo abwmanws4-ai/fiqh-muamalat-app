@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
 import { supabase } from '../../lib/supabase'
 import AssignmentNotification from '../shared/AssignmentNotification'
+import { useAuth } from '../../app/auth-context'
+import SyncStatus from '../../components/SyncStatus'
+import { useOnline } from '../../lib/useOnline'
+import { loadSection, saveSection } from '../../lib/userCache'
 
 const card = 'rounded-2xl border border-light-blue bg-white p-5 shadow-sm'
 const btn = 'rounded-xl bg-primary px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-primary-hover disabled:opacity-60'
@@ -34,7 +38,17 @@ interface RetakeRequest {
   reason: string
 }
 
+interface AssignmentsCache {
+  assignments: Assignment[]
+  submissions: Record<string, Submission>
+  retakes: Record<string, RetakeRequest>
+}
+
 export default function StudentAssignmentsTab() {
+  const { profile } = useAuth()
+  const meId = profile?.id
+  const online = useOnline()
+  const [savedAt, setSavedAt] = useState<number | null>(null)
   const [assignments, setAssignments] = useState<Assignment[]>([])
   const [submissions, setSubmissions] = useState<Record<string, Submission>>({})
   const [retakes, setRetakes] = useState<Record<string, RetakeRequest>>({})
@@ -57,8 +71,26 @@ export default function StudentAssignmentsTab() {
   const [retakeReason, setRetakeReason] = useState('')
 
   const loadData = useCallback(async () => {
-    if (!supabase) return
+    if (!supabase || !meId) return
     setLoading(true)
+    setError(null)
+
+    const cached = await loadSection<AssignmentsCache>('assignments', meId)
+    if (cached) {
+      setAssignments(cached.data.assignments)
+      setSubmissions(cached.data.submissions)
+      setRetakes(cached.data.retakes)
+      setSavedAt(cached.savedAt)
+      setLoading(false)
+    }
+    // دون إنترنت أو دون جلسة صالحة لا نطلب شيئًا، حتى لا يُمسح المحفوظ
+    if (!navigator.onLine || !(await supabase.auth.getSession()).data.session) {
+      setLoading(false)
+      return
+    }
+    const nextSubs: Record<string, Submission> = {}
+    const nextRetakes: Record<string, RetakeRequest> = {}
+    let complete = true
     
     // جلب التكاليف المنشورة فقط
     const { data: asgData, error: asgErr } = await supabase
@@ -67,7 +99,7 @@ export default function StudentAssignmentsTab() {
       .eq('published', true)
       .order('created_at', { ascending: false })
 
-    if (asgErr) { setError('تعذّر تحميل التكاليف.'); setLoading(false); return }
+    if (asgErr) { if (!cached) setError('تعذّر تحميل التكاليف.'); setLoading(false); return }
     const asgList = (asgData ?? []) as Assignment[]
     setAssignments(asgList)
 
@@ -78,8 +110,9 @@ export default function StudentAssignmentsTab() {
         .select('*, assignment_files(id, file_path, file_name)')
         .in('assignment_id', asgList.map(a => a.id))
 
-      if (!subErr) {
-        const subMap: Record<string, Submission> = {}
+      if (subErr) complete = false
+      else {
+        const subMap = nextSubs
         for (const s of (subData ?? []) as unknown as Submission[]) {
           subMap[s.assignment_id] = s
         }
@@ -88,11 +121,12 @@ export default function StudentAssignmentsTab() {
         // جلب طلبات الإعادة
         const subIds = Object.values(subMap).map(s => s.id)
         if (subIds.length > 0) {
-          const { data: rqData } = await supabase
+          const { data: rqData, error: rqErr } = await supabase
             .from('assignment_retake_requests')
             .select('id, status, reason')
             .in('submission_id', subIds)
-          const rqMap: Record<string, RetakeRequest> = {}
+          if (rqErr) complete = false
+          const rqMap = nextRetakes
           if (rqData) {
             for (const r of rqData) {
               // نربط الطلب بمعرف التسليم عبر البحث (لأننا لم نجلبه صراحة)
@@ -104,12 +138,19 @@ export default function StudentAssignmentsTab() {
         }
       }
     }
+    // لا نكتب فوق المحفوظ بنتيجة ناقصة
+    if (complete) {
+      setSavedAt(await saveSection<AssignmentsCache>('assignments', meId, {
+        assignments: asgList, submissions: nextSubs, retakes: nextRetakes,
+      }))
+    }
     setLoading(false)
-  }, [])
+  }, [meId])
 
-  useEffect(() => { void loadData() }, [loadData])
+  useEffect(() => { void loadData() }, [loadData, online])
 
   async function submitAssignment() {
+    if (!navigator.onLine) { setError('لا يمكن الإرسال دون إنترنت.'); return }
     if (!supabase || !activeAsg) return
     if (!file) { setError('الرجاء اختيار ملف PDF.'); return }
     if (file.type !== 'application/pdf') { setError('يُسمح بملفات PDF فقط.'); return }
@@ -184,6 +225,7 @@ export default function StudentAssignmentsTab() {
   }
 
   async function deleteSubmission(asg: Assignment) {
+    if (!navigator.onLine) { setError('لا يمكن الإرسال دون إنترنت.'); return }
     if (!supabase) return
     const sub = submissions[asg.id]
     if (!sub || sub.status === 'graded') return
@@ -200,6 +242,7 @@ export default function StudentAssignmentsTab() {
   }
 
   async function sendRetakeRequest() {
+    if (!navigator.onLine) { setError('لا يمكن الإرسال دون إنترنت.'); return }
     if (!supabase || !retakeModal) return
     if (retakeReason.trim().length < 3) { setError('اكتب سببًا واضحًا.'); return }
     setBusy(true)
@@ -220,6 +263,8 @@ export default function StudentAssignmentsTab() {
       </section>
 
       {error && <p className="rounded-xl bg-error-soft p-3 text-error">{error}</p>}
+
+      <SyncStatus online={online} savedAt={savedAt} />
 
       {assignments.length === 0 ? (
         <p className="rounded-xl bg-bg p-6 text-center text-ink-muted">لا توجد تكاليف منشورة حاليًا.</p>
@@ -243,19 +288,19 @@ export default function StudentAssignmentsTab() {
 
                   <div className="flex flex-col items-end gap-2">
                     {!sub && (
-                      <button className={btn} onClick={() => setActiveAsg(asg)}>رفع البحث (PDF)</button>
+                      <button className={btn} onClick={() => setActiveAsg(asg)} disabled={!online}>رفع البحث (PDF)</button>
                     )}
 
                     {sub && sub.status === 'draft' && (
-                      <button className={btn} onClick={() => setActiveAsg(asg)}>إكمال الرفع</button>
+                      <button className={btn} onClick={() => setActiveAsg(asg)} disabled={!online}>إكمال الرفع</button>
                     )}
 
                     {sub && sub.status === 'submitted' && (
                       <div className="text-end">
                         <span className="rounded-lg bg-warning-soft px-3 py-1 text-sm font-bold text-ink ring-1 ring-warning">بانتظار التصحيح</span>
                         <div className="mt-2 flex gap-2">
-                          <button className={btnOutline + ' !text-xs'} onClick={() => setActiveAsg(asg)} disabled={busy}>استبدال</button>
-                          <button className={btnDanger + ' !text-xs'} onClick={() => void deleteSubmission(asg)} disabled={busy}>حذف</button>
+                          <button className={btnOutline + ' !text-xs'} onClick={() => setActiveAsg(asg)} disabled={busy || !online}>استبدال</button>
+                          <button className={btnDanger + ' !text-xs'} onClick={() => void deleteSubmission(asg)} disabled={busy || !online}>حذف</button>
                         </div>
                       </div>
                     )}
@@ -310,7 +355,7 @@ export default function StudentAssignmentsTab() {
             )}
 
             <div className="mt-6 flex gap-2">
-              <button className={btn} onClick={() => void submitAssignment()} disabled={busy || uploadStatus === 'success'}>
+              <button className={btn} onClick={() => void submitAssignment()} disabled={!online || busy || uploadStatus === 'success'}>
                 {uploadStatus === 'uploading' ? 'جارٍ الرفع...' : 'تسليم البحث'}
               </button>
               <button className={btnOutline} onClick={() => { setActiveAsg(null); setFile(null); setNote(''); setUploadStatus('idle'); setUploadMessage(''); }} disabled={busy}>إلغاء</button>
@@ -353,7 +398,7 @@ export default function StudentAssignmentsTab() {
             <p className="mt-1 text-sm text-ink-muted">{retakeModal.asg.title}</p>
             <textarea rows={4} className={input} placeholder="اكتب سبب طلب الإعادة..." value={retakeReason} onChange={e => setRetakeReason(e.target.value)} />
             <div className="mt-4 flex gap-2">
-              <button className={btn} onClick={() => void sendRetakeRequest()} disabled={busy}>إرسال الطلب</button>
+              <button className={btn} onClick={() => void sendRetakeRequest()} disabled={busy || !online}>إرسال الطلب</button>
               <button className={btnOutline} onClick={() => setRetakeModal(null)} disabled={busy}>إلغاء</button>
             </div>
           </div>

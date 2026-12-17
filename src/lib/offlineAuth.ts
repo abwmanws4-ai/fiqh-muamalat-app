@@ -1,5 +1,6 @@
 import type { Profile } from '../types'
 import { clearCache } from './offlineDb'
+import { clearSections } from './userCache'
 
 const KEY = 'fiqh_auth_profile_v1'
 
@@ -25,7 +26,10 @@ export function rememberProfile(profile: Profile): void {
 /** يمسح الملف الشخصي ودرجات الطالب المحفوظة محليًا */
 export function forgetProfile(): void {
   const id = readProfile()?.id
-  if (id) void clearCache(`student_home_v1_${id}`)
+  if (id) {
+    void clearCache(`student_home_v1_${id}`)
+    clearSections(id)
+  }
   localStorage.removeItem(KEY)
 }
 

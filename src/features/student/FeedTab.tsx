@@ -2,6 +2,10 @@ import { useCallback, useEffect, useState } from 'react'
 import { useAuth } from '../../app/auth-context'
 import { supabase } from '../../lib/supabase'
 
+import SyncStatus from '../../components/SyncStatus'
+import { useOnline } from '../../lib/useOnline'
+import { loadSection, saveSection } from '../../lib/userCache'
+
 const BUCKET = 'platform-files'
 const CURRICULUM_BUCKET = 'course-files'
 const card = 'rounded-2xl border border-light-blue bg-white p-5 shadow-sm'
@@ -144,10 +148,32 @@ export default function FeedTab() {
   })
 
   const [showAdd, setShowAdd] = useState(false)
+  const online = useOnline()
+  const [savedAt, setSavedAt] = useState<number | null>(null)
+
+  interface FeedCache {
+    posts: PostRow[]; comments: CommentRow[]; likesByPost: Record<string, string[]>
+    profilesMap: Record<string, ProfileLite>; materials: MaterialWithCtx[]; ranking: RankRow[]
+    currentActivity: CurrentActivity | null; best: BestRow | null; stats: StatsRow
+  }
 
   const loadAll = useCallback(async () => {
     if (!supabase) return
     setLoading(true); setError(null)
+
+    const cached = me ? await loadSection<FeedCache>('feed', me) : null
+    if (cached) {
+      const d = cached.data
+      setPosts(d.posts); setComments(d.comments); setLikesByPost(d.likesByPost)
+      setProfilesMap(d.profilesMap); setMaterials(d.materials); setRanking(d.ranking)
+      setCurrentActivity(d.currentActivity); setBest(d.best); setStats(d.stats)
+      setSavedAt(cached.savedAt)
+      setLoading(false)
+    }
+    // دون إنترنت أو دون جلسة صالحة لا نطلب شيئًا، حتى لا يُمسح المحفوظ
+    if (!navigator.onLine || !(await supabase.auth.getSession()).data.session) {
+      setLoading(false); return
+    }
 
     const [
       pRes, cRes, lRes, rRes, curActRes, bRes, stRes, lsRes, msRes, wkRes, qRes, atRes,
@@ -175,7 +201,7 @@ export default function FeedTab() {
     ])
 
     if (pRes.error || cRes.error || lRes.error) {
-      setError('تعذّر تحميل بيانات المنصة.')
+      if (!cached) setError('تعذّر تحميل بيانات المنصة.')
       setLoading(false); return
     }
 
@@ -222,37 +248,47 @@ export default function FeedTab() {
     setMaterials(mats)
 
     // ⬇️ أوائل النشاط المفتوح حاليًا
-    if (!rRes.error) setRanking((rRes.data ?? []) as RankRow[])
+    const nextRanking = rRes.error ? cached?.data.ranking ?? [] : (rRes.data ?? []) as RankRow[]
+    setRanking(nextRanking)
 
     // ⬇️ بيانات النشاط المفتوح (للحالة الفارغة)
     type RawAct = { id: string; title: string; week_id: string; weeks: unknown }
     const rawAct = curActRes.data as RawAct | null
+    let nextActivity: CurrentActivity | null = null
     if (rawAct) {
       const wkRel = rawAct.weeks as { number: number } | { number: number }[] | null
       const wkNum = Array.isArray(wkRel) ? (wkRel[0]?.number ?? 0) : (wkRel?.number ?? 0)
-      setCurrentActivity({ id: rawAct.id, title: rawAct.title, weekNumber: wkNum })
-    } else {
-      setCurrentActivity(null)
+      nextActivity = { id: rawAct.id, title: rawAct.title, weekNumber: wkNum }
     }
+    setCurrentActivity(nextActivity)
 
     const bArr = (bRes.data ?? []) as BestRow[]
     setBest(bArr[0] ?? null)
 
-    setStats({
+    const nextStats: StatsRow = {
       students: ((stRes.data ?? []) as unknown[]).length,
       lessons: ((lsRes.data ?? []) as unknown[]).length,
       materials: rawMaterials.length,
       weeks: ((wkRes.data ?? []) as unknown[]).length,
       questions: ((qRes.data ?? []) as unknown[]).length,
       attempts: ((atRes.data ?? []) as unknown[]).length,
-    })
+    }
+    setStats(nextStats)
+
+    if (me) {
+      setSavedAt(await saveSection<FeedCache>('feed', me, {
+        posts: postsList, comments: commentsList, likesByPost: lb, profilesMap: profMap, materials: mats,
+        ranking: nextRanking, currentActivity: nextActivity, best: bArr[0] ?? null, stats: nextStats,
+      }))
+    }
 
     setLoading(false)
-  }, [])
+  }, [me])
 
-  useEffect(() => { void loadAll() }, [loadAll])
+  useEffect(() => { void loadAll() }, [loadAll, online])
 
   async function toggleLike(postId: string) {
+    if (!navigator.onLine) { setError('لا يمكن تنفيذ هذا دون إنترنت.'); return }
     if (!supabase || !me) return
     const liked = (likesByPost[postId] ?? []).includes(me)
     if (liked) {
@@ -266,6 +302,7 @@ export default function FeedTab() {
   }
 
   async function addComment(postId: string, text: string) {
+    if (!navigator.onLine) { setError('لا يمكن تنفيذ هذا دون إنترنت.'); return }
     if (!supabase || !me) return
     const t = text.trim(); if (!t) return
     const { error } = await supabase.from('post_comments').insert({ post_id: postId, author_id: me, text: t })
@@ -274,6 +311,7 @@ export default function FeedTab() {
   }
 
   async function deleteComment(id: string) {
+    if (!navigator.onLine) { setError('لا يمكن تنفيذ هذا دون إنترنت.'); return }
     if (!supabase) return
     if (!window.confirm('حذف هذا التعليق؟')) return
     const { error } = await supabase.from('post_comments').delete().eq('id', id)
@@ -281,12 +319,14 @@ export default function FeedTab() {
   }
 
   async function togglePin(p: PostRow) {
+    if (!navigator.onLine) { setError('لا يمكن تنفيذ هذا دون إنترنت.'); return }
     if (!supabase) return
     const { error } = await supabase.from('posts').update({ pinned: !p.pinned }).eq('id', p.id)
     if (error) setError(error.message); else await loadAll()
   }
 
   async function hidePost(p: PostRow) {
+    if (!navigator.onLine) { setError('لا يمكن تنفيذ هذا دون إنترنت.'); return }
     if (!supabase) return
     if (!window.confirm(p.hidden ? 'إظهار المنشور للطلاب؟' : 'إخفاء المنشور عن الطلاب؟')) return
     const { error } = await supabase.from('posts').update({ hidden: !p.hidden }).eq('id', p.id)
@@ -294,6 +334,7 @@ export default function FeedTab() {
   }
 
   async function deletePost(p: PostRow) {
+    if (!navigator.onLine) { setError('لا يمكن تنفيذ هذا دون إنترنت.'); return }
     if (!supabase) return
     if (!window.confirm('حذف المنشور نهائيًا؟ سيُحذف معه كل تعليقاته.')) return
     if (p.attachment_path) await supabase.storage.from(BUCKET).remove([p.attachment_path])
@@ -363,6 +404,8 @@ export default function FeedTab() {
           <span className="flex-1 bg-warning" />
         </div>
       </section>
+
+      <SyncStatus online={online} savedAt={savedAt} />
 
       {error && <p className="rounded-xl bg-error-soft p-3 text-sm font-semibold text-error">{error}</p>}
 

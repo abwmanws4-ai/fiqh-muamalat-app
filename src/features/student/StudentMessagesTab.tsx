@@ -5,6 +5,10 @@ import { useAuth } from '../../app/auth-context'
 import { MESSAGES_READ_EVENT } from './useUnreadStudentMessages'
 import MessageReactions, { type ReactionRow } from '../shared/MessageReactions'
 
+import SyncStatus from '../../components/SyncStatus'
+import { useOnline } from '../../lib/useOnline'
+import { loadSection, saveSection } from '../../lib/userCache'
+
 const BUCKET = 'platform-files'
 
 const card = 'rounded-2xl border border-light-blue bg-white p-5 shadow-sm'
@@ -96,6 +100,8 @@ export default function StudentMessagesTab() {
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editBody, setEditBody] = useState('')
   const [busy, setBusy] = useState(false)
+  const online = useOnline()
+  const [savedAt, setSavedAt] = useState<number | null>(null)
 
   const notify = useCallback((type: 'success' | 'error', text: string) => {
     setNotice({ type, text })
@@ -106,6 +112,24 @@ export default function StudentMessagesTab() {
     if (!supabase || !meId) return
     if (!silent) setLoading(true)
 
+    interface MessagesCache {
+      messages: Message[]; reactions: ReactionRow[]; teacherId: string | null; isBlocked: boolean
+    }
+    const cached = await loadSection<MessagesCache>('messages', meId)
+    if (cached) {
+      setMessages(cached.data.messages)
+      setReactions(cached.data.reactions)
+      setTeacherId(cached.data.teacherId)
+      setIsBlocked(cached.data.isBlocked)
+      setSavedAt(cached.savedAt)
+      setLoading(false)
+    }
+    // دون إنترنت أو دون جلسة صالحة لا نطلب شيئًا، حتى لا يُمسح المحفوظ
+    if (!navigator.onLine || !(await supabase.auth.getSession()).data.session) {
+      setLoading(false)
+      return
+    }
+
     const [res, teacherRes, blockRes] = await Promise.all([
       fetchMessages(supabase, `sender_id.eq.${meId},recipient_id.eq.${meId},recipient_id.is.null`),
       supabase.from('profiles').select('id').eq('role', 'teacher').limit(1).maybeSingle(),
@@ -115,7 +139,7 @@ export default function StudentMessagesTab() {
     if (!blockRes.error) setIsBlocked(Boolean(blockRes.data))
 
     if (res.error) {
-      notify('error', `تعذّر جلب الرسائل: ${res.error}`)
+      if (!cached) notify('error', `تعذّر جلب الرسائل: ${res.error}`)
       if (!silent) setLoading(false)
       return
     }
@@ -142,13 +166,24 @@ export default function StudentMessagesTab() {
     setNewIds(new Set(toMarkRead))
     setMessages(rows)
 
+    let nextReactions = cached?.data.reactions ?? []
     if (rows.length > 0) {
       const rxRes = await supabase
         .from('message_reactions')
         .select('message_id, user_id, emoji')
         .in('message_id', rows.map((m) => m.id))
-      if (!rxRes.error) setReactions((rxRes.data ?? []) as ReactionRow[])
+      if (!rxRes.error) {
+        nextReactions = (rxRes.data ?? []) as ReactionRow[]
+        setReactions(nextReactions)
+      }
     }
+
+    setSavedAt(await saveSection<MessagesCache>('messages', meId, {
+      messages: rows,
+      reactions: nextReactions,
+      teacherId: tId,
+      isBlocked: blockRes.error ? cached?.data.isBlocked ?? false : Boolean(blockRes.data),
+    }))
 
     if (!silent) setLoading(false)
 
@@ -166,7 +201,7 @@ export default function StudentMessagesTab() {
 
   useEffect(() => {
     void load(false)
-  }, [load])
+  }, [load, online])
 
   const reactionsByMsg = useMemo(() => {
     const map = new Map<string, ReactionRow[]>()
@@ -198,7 +233,7 @@ export default function StudentMessagesTab() {
   }
 
   async function toggleReaction(messageId: string, emoji: string) {
-    if (!supabase || !meId) return
+    if (!supabase || !meId || !navigator.onLine) return
     const exists = reactions.some((r) => r.message_id === messageId && r.user_id === meId && r.emoji === emoji)
     if (exists) {
       const { error } = await supabase
@@ -379,6 +414,8 @@ export default function StudentMessagesTab() {
         </p>
       )}
 
+      <SyncStatus online={online} savedAt={savedAt} />
+
       {notice && (
         <p
           role="status"
@@ -427,7 +464,7 @@ export default function StudentMessagesTab() {
                 onChange={(e) => setNewFile(e.target.files?.[0] ?? null)}
               />
             </div>
-            <button type="button" className={btn} onClick={() => void sendNewMessage()} disabled={busy}>
+            <button type="button" className={btn} onClick={() => void sendNewMessage()} disabled={busy || !online}>
               {busy ? 'جارٍ الإرسال...' : 'إرسال إلى الأستاذ'}
             </button>
           </div>
@@ -549,7 +586,7 @@ export default function StudentMessagesTab() {
                               type="button"
                               className={btn}
                               onClick={() => void saveEdit(m.id)}
-                              disabled={busy}
+                              disabled={busy || !online}
                             >
                               {busy ? 'جارٍ الحفظ...' : 'حفظ التعديل'}
                             </button>
@@ -573,6 +610,7 @@ export default function StudentMessagesTab() {
                         <button
                           type="button"
                           onClick={() => void openAttachment(m.attachment_path as string)}
+                          disabled={!online}
                           className="mt-2 inline-flex items-center gap-1 rounded-lg bg-primary-soft px-3 py-1.5 text-xs font-bold text-primary hover:bg-primary hover:text-white"
                         >
                           📎 فتح المرفق / الصورة
@@ -586,7 +624,7 @@ export default function StudentMessagesTab() {
                             meId={meId}
                             reactions={reactionsByMsg.get(m.id) ?? []}
                             onToggle={(id, emoji) => void toggleReaction(id, emoji)}
-                            disableAdd={isBlocked || !reactionsAllowed}
+                            disableAdd={!online || isBlocked || !reactionsAllowed}
                           />
                           {!reactionsAllowed && (
                             <span className="text-[11px] font-semibold text-ink-muted">🚫 التفاعلات مغلقة</span>
@@ -645,7 +683,7 @@ export default function StudentMessagesTab() {
                             onChange={(e) => setReplyFile(e.target.files?.[0] ?? null)}
                           />
                           <div className="mt-2 flex items-center gap-3">
-                            <button type="button" className={btn} onClick={() => void sendReply()} disabled={busy}>
+                            <button type="button" className={btn} onClick={() => void sendReply()} disabled={busy || !online}>
                               {busy ? 'جارٍ الإرسال...' : 'إرسال الرد'}
                             </button>
                             <button
