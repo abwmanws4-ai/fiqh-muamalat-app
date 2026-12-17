@@ -30,7 +30,41 @@ export interface OutboxCommentItem {
   error?: string
 }
 
-export type OutboxItem = OutboxMessageItem | OutboxCommentItem
+export interface OutboxAnswerPayload {
+  question_id: string
+  option_id?: string
+  text_answer?: string
+}
+
+export interface OutboxPracticeAttemptItem {
+  id: string
+  type: 'practice_attempt'
+  examId: string
+  examTitle: string
+  answers: OutboxAnswerPayload[]
+  violationCount: number
+  elapsedSeconds: number
+  createdAt: string
+  status: OutboxStatus
+  error?: string
+}
+
+export interface OutboxSelfTestAttemptItem {
+  id: string
+  type: 'selftest_attempt'
+  activityId: string
+  activityTitle: string
+  answers: OutboxAnswerPayload[]
+  createdAt: string
+  status: OutboxStatus
+  error?: string
+}
+
+export type OutboxItem =
+  | OutboxMessageItem
+  | OutboxCommentItem
+  | OutboxPracticeAttemptItem
+  | OutboxSelfTestAttemptItem
 
 // قفل تسلسلي (mutex) حول كل عمليات القراءة والكتابة والتفريغ
 let lockChain: Promise<unknown> = Promise.resolve()
@@ -54,6 +88,31 @@ export function isPrimaryKeyDuplicate(err: unknown): boolean {
   if (e.code !== '23505') return false
   const text = `${e.message ?? ''} ${e.details ?? ''} ${e.hint ?? ''}`.toLowerCase()
   return text.includes('pkey') || /\(\s*"?id"?\s*\)\s*=/.test(text)
+}
+
+export function arabicPermanentError(raw: string): string {
+  const m = raw.toLowerCase()
+  if (m.includes('exam not found')) return 'لم يعد الاختبار منشورًا أو أُغلق.'
+  if (m.includes('not_allowed')) return 'غير مصرح لك بهذا الاختبار.'
+  if (m.includes('already_submitted')) return 'تم تسليم هذا الاختبار مسبقًا.'
+  if (m.includes('already_graded_use_retake_request')) return 'قام الأستاذ بتصحيح اختبارك بالفعل؛ يمكنك طلب إعادة عند الاتصال.'
+  if (m.includes('closed') || m.includes('not open') || m.includes('not_open')) return 'أُغلق النشاط قبل وصول إجاباتك.'
+  return raw || 'تعذّر الإرسال'
+}
+
+export function canStartPracticeExam(examMode: string | undefined, online: boolean): boolean {
+  if (examMode === 'makeup' && !online) return false
+  return true
+}
+
+export function sanitizeQuestionsForCache<T extends Record<string, unknown>>(questions: T[]): T[] {
+  return questions.map((q) => {
+    const copy = { ...q }
+    delete copy.correct_option_id
+    delete copy.correct_tf
+    delete copy.model_answer
+    return copy
+  })
 }
 
 async function readUnsafe(userId: string): Promise<OutboxItem[]> {
@@ -110,6 +169,24 @@ async function sendItem(item: OutboxItem): Promise<{ error: unknown | null }> {
     })
     return { error }
   }
+  if (item.type === 'practice_attempt') {
+    const { error } = await supabase.rpc('submit_practice_attempt', {
+      p_exam_id: item.examId,
+      p_answers: item.answers,
+      p_violation_count: item.violationCount,
+      p_elapsed_seconds: item.elapsedSeconds,
+      p_client_attempt_id: item.id,
+    })
+    return { error }
+  }
+  if (item.type === 'selftest_attempt') {
+    const { error } = await supabase.rpc('submit_attempt', {
+      p_activity_id: item.activityId,
+      p_answers: item.answers,
+      p_submit: true,
+    })
+    return { error }
+  }
   const { error } = await supabase.from('messages').insert({
     id: item.id,
     sender_id: item.senderId,
@@ -160,7 +237,7 @@ export async function flushOutbox(userId: string): Promise<number> {
           stoppedByNetwork = true
           remaining.push(item)
         } else {
-          const msg = (error as { message?: string }).message ?? 'تعذّر الإرسال'
+          const msg = arabicPermanentError((error as { message?: string }).message ?? 'تعذّر الإرسال')
           remaining.push({ ...item, status: 'failed', error: msg })
         }
       } catch (err) {
@@ -169,7 +246,7 @@ export async function flushOutbox(userId: string): Promise<number> {
           stoppedByNetwork = true
           remaining.push(item)
         } else {
-          const msg = err instanceof Error ? err.message : 'تعذّر الإرسال'
+          const msg = arabicPermanentError(err instanceof Error ? err.message : 'تعذّر الإرسال')
           remaining.push({ ...item, status: 'failed', error: msg })
         }
       }

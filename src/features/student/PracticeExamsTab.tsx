@@ -1,5 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { supabase } from '../../lib/supabase';
+import { useAuth } from '../../app/auth-context';
+import { isNetworkError, reportNetworkError, reportNetworkSuccess, useOnline } from '../../lib/useOnline';
+import { loadSection, saveSection } from '../../lib/userCache';
+import {
+  OUTBOX_CHANGED_EVENT,
+  canStartPracticeExam,
+  enqueueOutbox,
+  flushOutbox,
+  getOutbox,
+  removeOutboxItem,
+  retryOutboxItem,
+  sanitizeQuestionsForCache,
+  type OutboxPracticeAttemptItem,
+} from '../../lib/outbox';
 
 const sb = supabase!;
 
@@ -143,8 +157,22 @@ function EssayReview({ item, level }: { item: Item; level: number }) {
   );
 }
 
+interface PracticeCache {
+  exams: Exam[];
+  current: Record<string, CurAttempt>;
+  questionsByExam: Record<string, Q[]>;
+}
+
 export default function PracticeExamsTab() {
+  const { profile } = useAuth();
+  const meId = profile?.id ?? '';
+  const online = useOnline();
   const [phase, setPhase] = useState<'list' | 'taking' | 'report' | 'submitted_makeup'>('list');
+  const [cachedQuestions, setCachedQuestions] = useState<Record<string, Q[]>>({});
+  const [offlineReady, setOfflineReady] = useState(false);
+  const [queuedAttempts, setQueuedAttempts] = useState<OutboxPracticeAttemptItem[]>([]);
+  const [queueNotice, setQueueNotice] = useState('');
+  const [viewingQueuedId, setViewingQueuedId] = useState<string | null>(null);
   const [exams, setExams] = useState<Exam[]>([]);
   const [current, setCurrent] = useState<Record<string, CurAttempt>>({});
   const [active, setActive] = useState<Exam | null>(null);
@@ -171,22 +199,97 @@ export default function PracticeExamsTab() {
 
   useEffect(() => { answersRef.current = answers; }, [answers]);
 
-  async function loadList() {
-    const { data: ex } = await sb.from('practice_exams').select('*').eq('is_published', true)
-      .order('created_at', { ascending: false });
-    setExams((ex as Exam[]) ?? []);
-    const { data: at } = await sb.from('practice_attempts').select('id, exam_id, score').eq('is_current', true);
-    const map: Record<string, CurAttempt> = {};
-    (at ?? []).forEach((a: { id: string; exam_id: string; score: number }) => { map[a.exam_id] = { id: a.id, score: a.score }; });
-    setCurrent(map);
-  }
-  useEffect(() => { loadList(); }, []);
+  const refreshOutbox = useCallback(async () => {
+    if (!meId) return;
+    const items = await getOutbox(meId);
+    setQueuedAttempts(items.filter((x): x is OutboxPracticeAttemptItem => x.type === 'practice_attempt'));
+  }, [meId]);
 
-  const draftKey = (id: string) => 'pe_draft_' + id;
+  const loadList = useCallback(async () => {
+    if (!meId) return;
+    const cached = await loadSection<PracticeCache>('practice', meId);
+    if (cached) {
+      setExams(cached.data.exams);
+      setCurrent(cached.data.current);
+      setCachedQuestions(cached.data.questionsByExam);
+      setOfflineReady(Object.keys(cached.data.questionsByExam).length > 0);
+    }
+
+    // لا نكتب الكاش بقائمة فارغة عند انقطاع الإنترنت أو غياب الجلسة
+    if (!navigator.onLine || !(await sb.auth.getSession()).data.session) return;
+
+    const [exRes, atRes] = await Promise.all([
+      sb.from('practice_exams').select('*').eq('is_published', true).order('created_at', { ascending: false }),
+      sb.from('practice_attempts').select('id, exam_id, score').eq('is_current', true),
+    ]);
+    if (exRes.error || atRes.error) {
+      if (isNetworkError(exRes.error ?? atRes.error)) reportNetworkError();
+      return;
+    }
+    reportNetworkSuccess();
+
+    const nextExams = (exRes.data as Exam[]) ?? [];
+    const map: Record<string, CurAttempt> = {};
+    (atRes.data ?? []).forEach((a: { id: string; exam_id: string; score: number }) => {
+      map[a.exam_id] = { id: a.id, score: a.score };
+    });
+    setExams(nextExams);
+    setCurrent(map);
+
+    // حفظ الأسئلة (بلا إجابات) تلقائيًا للعمل دون إنترنت (غير التعويضي فقط)
+    const nextQMap: Record<string, Q[]> = { ...(cached?.data.questionsByExam ?? {}) };
+    await Promise.all(
+      nextExams
+        .filter((e) => e.exam_mode !== 'makeup')
+        .map(async (e) => {
+          const { data: qData, error: qErr } = await sb.rpc('get_practice_exam_questions', { p_exam_id: e.id });
+          if (!qErr && Array.isArray(qData)) {
+            nextQMap[e.id] = sanitizeQuestionsForCache(qData as Q[]);
+          }
+        })
+    );
+    setCachedQuestions(nextQMap);
+    setOfflineReady(Object.keys(nextQMap).length > 0);
+    await saveSection<PracticeCache>('practice', meId, {
+      exams: nextExams,
+      current: map,
+      questionsByExam: nextQMap,
+    });
+  }, [meId]);
+
   useEffect(() => {
-    if (phase !== 'taking' || !active) return;
-    try { localStorage.setItem(draftKey(active.id), JSON.stringify(answers)); } catch { /* ignore */ }
-  }, [answers, phase, active]);
+    void loadList();
+    if (online && meId) void flushOutbox(meId);
+  }, [loadList, online, meId]);
+
+  useEffect(() => {
+    void refreshOutbox();
+    const onChanged = () => {
+      void refreshOutbox();
+      if (navigator.onLine) void loadList();
+    };
+    window.addEventListener(OUTBOX_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(OUTBOX_CHANGED_EVENT, onChanged);
+  }, [refreshOutbox, loadList]);
+
+  // حفظ المسودة في userCache بمفتاح خاص بالمستخدم (غير localStorage العام)
+  useEffect(() => {
+    if (phase !== 'taking' || !active || !meId || active.exam_mode === 'makeup') return;
+    void (async () => {
+      const existing = (await loadSection<Record<string, Answers>>('practice_drafts', meId))?.data ?? {};
+      await saveSection('practice_drafts', meId, { ...existing, [active.id]: answers });
+    })();
+  }, [answers, phase, active, meId]);
+
+  const clearUserDraft = useCallback(async (examId: string) => {
+    if (!meId) return;
+    const existing = (await loadSection<Record<string, Answers>>('practice_drafts', meId))?.data ?? {};
+    if (examId in existing) {
+      const next = { ...existing };
+      delete next[examId];
+      await saveSection('practice_drafts', meId, next);
+    }
+  }, [meId]);
 
   const showReport = useCallback(async (attemptId: string, exam: Exam, secs: number | null) => {
     setBusy(true); setError('');
@@ -202,33 +305,79 @@ export default function PracticeExamsTab() {
     setConfirmOpen(false); setBusy(true); setError('');
     const payload = Object.entries(answersRef.current).map(([question_id, v]) => ({ question_id, ...v }));
     const secs = Math.max(1, Math.round((Date.now() - startedAt.current) / 1000));
+    const isMakeup = active.exam_mode === 'makeup';
+    const clientAttemptId = crypto.randomUUID();
+
+    if (!isMakeup && !online && meId) {
+      await enqueueOutbox(meId, {
+        id: clientAttemptId,
+        type: 'practice_attempt',
+        examId: active.id,
+        examTitle: active.title,
+        answers: payload,
+        violationCount: violationsRef.current,
+        elapsedSeconds: secs,
+        createdAt: new Date().toISOString(),
+        status: 'pending',
+      });
+      await clearUserDraft(active.id);
+      setQueueNotice('⏳ بانتظار الاتصال للتسليم والتصحيح');
+      setPhase('list');
+      setActive(null);
+      setBusy(false);
+      submittingRef.current = false;
+      return;
+    }
+
     const { data, error: e } = await sb.rpc('submit_practice_attempt', {
       p_exam_id: active.id,
       p_answers: payload,
       p_violation_count: violationsRef.current,
       p_elapsed_seconds: secs,
+      p_client_attempt_id: clientAttemptId,
     });
     if (document.fullscreenElement) {
       try { await document.exitFullscreen(); } catch { /* ignore */ }
     }
     if (e) {
+      if (!isMakeup && meId && (isNetworkError(e) || !navigator.onLine)) {
+        reportNetworkError();
+        await enqueueOutbox(meId, {
+          id: clientAttemptId,
+          type: 'practice_attempt',
+          examId: active.id,
+          examTitle: active.title,
+          answers: payload,
+          violationCount: violationsRef.current,
+          elapsedSeconds: secs,
+          createdAt: new Date().toISOString(),
+          status: 'pending',
+        });
+        await clearUserDraft(active.id);
+        setQueueNotice('⏳ بانتظار الاتصال للتسليم والتصحيح');
+        setPhase('list');
+        setActive(null);
+        setBusy(false);
+        submittingRef.current = false;
+        return;
+      }
       submittingRef.current = false;
       setBusy(false);
       return setError(e.message);
     }
-    try { localStorage.removeItem(draftKey(active.id)); } catch { /* ignore */ }
-    if (active.exam_mode === 'makeup') {
+    await clearUserDraft(active.id);
+    if (isMakeup) {
       setElapsed(secs);
       setPhase('submitted_makeup');
       setBusy(false);
       submittingRef.current = false;
-      loadList();
+      void loadList();
       return;
     }
     await showReport(data as string, active, secs);
     setBusy(false);
     submittingRef.current = false;
-  }, [active, showReport]);
+  }, [active, showReport, online, meId, clearUserDraft, loadList]);
 
   // مؤقّت الاختبار التعويضي
   useEffect(() => {
@@ -278,6 +427,10 @@ export default function PracticeExamsTab() {
 
   async function start(exam: Exam) {
     const isMakeup = exam.exam_mode === 'makeup';
+    if (!canStartPracticeExam(exam.exam_mode, online)) {
+      setError('الاختبار التعويضي يتطلب اتصالًا بالإنترنت.');
+      return;
+    }
     if (isMakeup) {
       const ok = window.confirm(
         `سيبدأ الاختبار التعويضي الآن في وضع الشاشة المغلقة:\n• المدة: ${exam.duration_minutes ?? 90} دقيقة\n• محاولة واحدة فقط\n• يُمنع النسخ أو مغادرة صفحة الاختبار\n\nهل أنت مستعد للبدء؟`
@@ -286,13 +439,30 @@ export default function PracticeExamsTab() {
       try { await document.documentElement.requestFullscreen(); } catch { /* ignore */ }
     }
     setBusy(true); setError('');
-    const { data, error: e } = await sb.rpc('get_practice_exam_questions', { p_exam_id: exam.id });
-    setBusy(false);
-    if (e) return setError(e.message);
-    let saved: Answers = {};
-    if (!isMakeup) {
-      try { saved = JSON.parse(localStorage.getItem(draftKey(exam.id)) ?? '{}') as Answers; } catch { saved = {}; }
+    let qList: Q[] | null = null;
+    if (online) {
+      const { data, error: e } = await sb.rpc('get_practice_exam_questions', { p_exam_id: exam.id });
+      if (!e && Array.isArray(data)) {
+        qList = sanitizeQuestionsForCache(data as Q[]);
+      } else if (!isMakeup && cachedQuestions[exam.id]?.length) {
+        qList = cachedQuestions[exam.id];
+      } else {
+        setBusy(false);
+        return setError(e?.message ?? 'تعذّر تحميل الأسئلة.');
+      }
+    } else if (cachedQuestions[exam.id]?.length) {
+      qList = cachedQuestions[exam.id];
+    } else {
+      setBusy(false);
+      return setError('أسئلة هذا الاختبار غير محفوظة بعد؛ افتح القائمة متصلًا بالإنترنت مرة واحدة.');
     }
+    setBusy(false);
+    let saved: Answers = {};
+    if (!isMakeup && meId) {
+      const allDrafts = (await loadSection<Record<string, Answers>>('practice_drafts', meId))?.data ?? {};
+      saved = allDrafts[exam.id] ?? {};
+    }
+    const data = qList;
     violationsRef.current = 0;
     submittingRef.current = false;
     setViolations(0);
@@ -309,11 +479,13 @@ export default function PracticeExamsTab() {
       await start(exam);
       return;
     }
-    if (cur) await showReport(cur.id, exam, null); else await start(exam);
+    if (cur && online) await showReport(cur.id, exam, null);
+    else await start(exam);
   }
 
   async function retake() {
     if (!active || active.exam_mode === 'makeup') return;
+    if (!online) { setError('إعادة المحاولة تتطلب اتصالًا بالإنترنت.'); return; }
     if (!window.confirm('ستبدأ محاولة جديدة وتختفي نتيجتك الحالية من شاشتك. هل أنت متأكد؟')) return;
     setBusy(true);
     await sb.rpc('retake_practice_exam', { p_exam_id: active.id });
@@ -366,9 +538,69 @@ export default function PracticeExamsTab() {
         <div className="rounded-2xl p-5 text-white" style={{ background: `linear-gradient(135deg, ${BLUE}, ${GREEN})` }}>
           <h2 className="text-2xl font-bold">🎯 الاختبارات التدريبية</h2>
           <p className="mt-1 text-sm opacity-90">تدرّب بحرية على أسئلة الاختبارات السابقة، كما تظهر هنا الاختبارات التعويضية الخاصة بالطلاب المأذون لهم.</p>
+          {offlineReady && <p className="mt-2 inline-block rounded-lg bg-white/20 px-2.5 py-0.5 text-xs font-semibold">✅ محفوظ للعمل دون إنترنت</p>}
         </div>
+        {queueNotice && <p className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm font-bold text-amber-900">{queueNotice}</p>}
         {error && <p className="rounded bg-red-50 p-2 text-red-700">{error}</p>}
         {exams.length === 0 && <p className="rounded-xl border bg-white p-6 text-center text-gray-500">لا توجد اختبارات متاحة الآن.</p>}
+        {queuedAttempts.length > 0 && (
+          <div className="space-y-2 rounded-2xl border border-amber-300 bg-amber-50/70 p-4">
+            <h3 className="text-sm font-bold text-amber-900">محاولات بانتظار التسليم ({queuedAttempts.length})</h3>
+            {queuedAttempts.map((qItem) => (
+              <div key={qItem.id} className="space-y-2 rounded-xl border bg-white p-3 text-sm">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-gray-800">{qItem.examTitle}</span>
+                  {qItem.status === 'pending' ? (
+                    <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-bold text-amber-900">⏳ بانتظار الاتصال للتسليم والتصحيح</span>
+                  ) : (
+                    <span className="rounded-full bg-red-100 px-2.5 py-0.5 text-xs font-bold text-red-700">❌ فشل التسليم</span>
+                  )}
+                </div>
+                {qItem.status === 'failed' && (
+                  <p className="text-xs font-semibold text-red-700">{qItem.error || 'تعذّر التسليم'}</p>
+                )}
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setViewingQueuedId(viewingQueuedId === qItem.id ? null : qItem.id)}
+                    className="rounded-lg border border-gray-300 px-2.5 py-1 font-semibold text-gray-700"
+                  >
+                    {viewingQueuedId === qItem.id ? 'إخفاء إجاباتي' : `عرض إجاباتي (${qItem.answers.length})`}
+                  </button>
+                  {qItem.status === 'failed' && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={!online}
+                        onClick={() => void retryOutboxItem(meId, qItem.id)}
+                        className="rounded-lg px-2.5 py-1 font-bold text-white disabled:opacity-50"
+                        style={{ background: BLUE }}
+                      >
+                        إعادة
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void removeOutboxItem(meId, qItem.id)}
+                        className="rounded-lg border border-red-400 px-2.5 py-1 font-bold text-red-700"
+                      >
+                        حذف
+                      </button>
+                    </>
+                  )}
+                </div>
+                {viewingQueuedId === qItem.id && (
+                  <ul className="space-y-1 rounded-lg bg-gray-50 p-2 text-xs text-gray-700">
+                    {qItem.answers.map((a, i) => (
+                      <li key={a.question_id}>
+                        <b>سؤال {i + 1}:</b> {a.text_answer ? a.text_answer : a.option_id ? 'تم اختيار إجابة' : '—'}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
         {exams.map((e) => {
           const isMakeup = e.exam_mode === 'makeup';
           const cur = current[e.id];
@@ -407,10 +639,17 @@ export default function PracticeExamsTab() {
                 {isMakeup && cur ? (
                   <span className="block w-full rounded-xl bg-gray-100 px-4 py-2.5 text-center text-sm font-bold text-gray-600 sm:inline-block sm:w-auto">مكتمل ✓</span>
                 ) : (
-                  <button disabled={busy} onClick={() => open(e)} className="w-full rounded-xl px-5 py-2.5 text-center text-sm font-bold text-white shadow-sm transition active:scale-[0.99] disabled:opacity-60 sm:w-auto sm:text-base"
-                    style={{ background: isMakeup ? AMBER : cur ? GREEN : BLUE }}>
-                    {isMakeup ? 'بدء الاختبار التعويضي 🔒' : cur ? 'استعراض نتيجتي' : 'ابدأ الاختبار ←'}
-                  </button>
+                  <div className="flex flex-col items-end gap-1">
+                    <button
+                      disabled={busy || (isMakeup && !online)}
+                      onClick={() => open(e)}
+                      className="w-full rounded-xl px-5 py-2.5 text-center text-sm font-bold text-white shadow-sm transition active:scale-[0.99] disabled:opacity-50 sm:w-auto sm:text-base"
+                      style={{ background: isMakeup ? AMBER : (cur && online) ? GREEN : BLUE }}
+                    >
+                      {isMakeup ? 'بدء الاختبار التعويضي 🔒' : (cur && online) ? 'استعراض نتيجتي' : 'ابدأ الاختبار ←'}
+                    </button>
+                    {isMakeup && !online && <span className="text-xs text-gray-500">يتطلب اتصالًا بالإنترنت</span>}
+                  </div>
                 )}
               </div>
             </div>
@@ -705,8 +944,8 @@ export default function PracticeExamsTab() {
           );
         })}
 
-        <button disabled={busy} onClick={retake} className="w-full rounded-2xl py-3 text-lg font-bold text-white disabled:opacity-60" style={{ background: BLUE }}>
-          🔄 إعادة المحاولة وتحسين نتيجتي
+        <button disabled={busy || !online} onClick={retake} className="w-full rounded-2xl py-3 text-lg font-bold text-white disabled:opacity-50" style={{ background: BLUE }}>
+          {online ? '🔄 إعادة المحاولة وتحسين نتيجتي' : '🔄 إعادة المحاولة (يتطلب اتصالًا بالإنترنت)'}
         </button>
       </div>
     );

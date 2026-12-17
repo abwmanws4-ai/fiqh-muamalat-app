@@ -1,7 +1,7 @@
 import { clearCache, loadCache, saveCache } from './offlineDb'
 
 /** الأقسام المحفوظة للقراءة دون إنترنت، ولكل مستخدم مفاتيحه */
-const SECTIONS = ['feed', 'messages', 'assignments', 'outbox'] as const
+const SECTIONS = ['feed', 'messages', 'assignments', 'outbox', 'practice', 'selftest', 'practice_drafts', 'selftest_drafts'] as const
 type Section = (typeof SECTIONS)[number]
 
 const key = (section: Section, userId: string) => `${section}_v1_${userId}`

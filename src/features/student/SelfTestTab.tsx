@@ -2,6 +2,18 @@ import { useCallback, useEffect, useState } from 'react'
 import { supabase } from '../../lib/supabase'
 import StudentExportView from './StudentExportView'
 import { useAuth } from '../../app/auth-context'
+import { isNetworkError, reportNetworkError, reportNetworkSuccess, useOnline } from '../../lib/useOnline'
+import { loadSection, saveSection } from '../../lib/userCache'
+import {
+  OUTBOX_CHANGED_EVENT,
+  enqueueOutbox,
+  flushOutbox,
+  getOutbox,
+  removeOutboxItem,
+  retryOutboxItem,
+  sanitizeQuestionsForCache,
+  type OutboxSelfTestAttemptItem,
+} from '../../lib/outbox'
 
 const card = 'rounded-2xl border border-light-blue bg-white p-5 shadow-sm'
 const btn = 'rounded-xl bg-primary px-5 py-2.5 text-base font-semibold text-white shadow-sm transition hover:bg-primary-hover active:bg-primary-active focus:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-60'
@@ -36,8 +48,23 @@ const TYPE_STYLE: Record<QType, TypeStyle> = {
   essay_reasoning: { headerBg: 'border-s-ink',       headerText: 'text-ink',         badgeBg: 'bg-ink/10 text-ink border-ink/20',                     barBg: 'bg-ink',       emoji: '🟨' },
 }
 
+interface SelfTestCache {
+  activities: Activity[]
+  weeks: Week[]
+  attempts: Record<string, Attempt>
+  retakes: Record<string, RetakeRow>
+  questionsByActivity: Record<string, { questions: Question[]; options: Record<string, Option[]>; aq: AQ[] }>
+}
+
 export default function SelfTestTab({ onAttemptSaved }: { onAttemptSaved?: () => void } = {}) {
   const { profile } = useAuth()
+  const meId = profile?.id ?? ''
+  const online = useOnline()
+  const [cachedQByAct, setCachedQByAct] = useState<SelfTestCache['questionsByActivity']>({})
+  const [offlineReady, setOfflineReady] = useState(false)
+  const [queuedSelfTests, setQueuedSelfTests] = useState<OutboxSelfTestAttemptItem[]>([])
+  const [queueNotice, setQueueNotice] = useState<string | null>(null)
+  const [viewingQueuedId, setViewingQueuedId] = useState<string | null>(null)
 
   const [activities, setActivities] = useState<Activity[]>([])
   const [weeks, setWeeks] = useState<Week[]>([])
@@ -72,8 +99,26 @@ export default function SelfTestTab({ onAttemptSaved }: { onAttemptSaved?: () =>
   const [showExport, setShowExport] = useState(false)
   const [exportData, setExportData] = useState<any[]>([])
 
+  const refreshOutbox = useCallback(async () => {
+    if (!meId) return
+    const items = await getOutbox(meId)
+    setQueuedSelfTests(items.filter((x): x is OutboxSelfTestAttemptItem => x.type === 'selftest_attempt'))
+  }, [meId])
+
   const load = useCallback(async () => {
-    if (!supabase) return
+    if (!supabase || !meId) return
+    const cached = await loadSection<SelfTestCache>('selftest', meId)
+    if (cached) {
+      setActivities(cached.data.activities)
+      setWeeks(cached.data.weeks)
+      setAttempts(cached.data.attempts)
+      setRetakes(cached.data.retakes)
+      setCachedQByAct(cached.data.questionsByActivity)
+      setOfflineReady(Object.keys(cached.data.questionsByActivity).length > 0)
+    }
+
+    if (!navigator.onLine || !(await supabase.auth.getSession()).data.session) return
+
     const [a, w, at, rq] = await Promise.all([
       supabase.from('activities').select('id,week_id,title,release,open'),
       supabase.from('weeks').select('id,number,title').order('number'),
@@ -81,32 +126,66 @@ export default function SelfTestTab({ onAttemptSaved }: { onAttemptSaved?: () =>
       supabase.from('retake_requests').select('id,activity_id,status,reason,created_at').order('created_at', { ascending: false }),
     ])
     if (a.error || w.error || at.error || rq.error) {
-      setError('تعذّر التحميل.')
-    } else {
-      const acts = (a.data ?? []) as Activity[]
-      const wks = (w.data ?? []) as Week[]
-
-      const m: Record<string, Attempt> = {}
-      for (const t of (at.data ?? []) as Attempt[]) m[t.activity_id] = t
-      setAttempts(m)
-
-      const visibleActs = acts.filter((act) => act.open === true || ['submitted', 'graded'].includes(m[act.id]?.status ?? ''))
-      const sortedActs = visibleActs.sort((act1, act2) => {
-        const num1 = wks.find(x => x.id === act1.week_id)?.number || 0
-        const num2 = wks.find(x => x.id === act2.week_id)?.number || 0
-        return num2 - num1
-      })
-
-      setActivities(sortedActs)
-      setWeeks(wks)
-      const rm: Record<string, RetakeRow> = {}
-      for (const r of (rq.data ?? []) as RetakeRow[]) {
-        if (!rm[r.activity_id]) rm[r.activity_id] = r
-      }
-      setRetakes(rm)
-      setError(null)
+      const firstErr = a.error ?? w.error ?? at.error ?? rq.error
+      if (isNetworkError(firstErr)) reportNetworkError()
+      if (!cached) setError('تعذّر التحميل.')
+      return
     }
-  }, [])
+    reportNetworkSuccess()
+
+    const acts = (a.data ?? []) as Activity[]
+    const wks = (w.data ?? []) as Week[]
+
+    const m: Record<string, Attempt> = {}
+    for (const t of (at.data ?? []) as Attempt[]) m[t.activity_id] = t
+    setAttempts(m)
+
+    const visibleActs = acts.filter((act) => act.open === true || ['submitted', 'graded'].includes(m[act.id]?.status ?? ''))
+    const sortedActs = visibleActs.sort((act1, act2) => {
+      const num1 = wks.find(x => x.id === act1.week_id)?.number || 0
+      const num2 = wks.find(x => x.id === act2.week_id)?.number || 0
+      return num2 - num1
+    })
+
+    setActivities(sortedActs)
+    setWeeks(wks)
+    const rm: Record<string, RetakeRow> = {}
+    for (const r of (rq.data ?? []) as RetakeRow[]) {
+      if (!rm[r.activity_id]) rm[r.activity_id] = r
+    }
+    setRetakes(rm)
+    setError(null)
+
+    const nextQMap: SelfTestCache['questionsByActivity'] = { ...(cached?.data.questionsByActivity ?? {}) }
+    await Promise.all(
+      sortedActs
+        .filter((act) => act.open === true)
+        .map(async (act) => {
+          const { data: qData, error: qErr } = await supabase!.rpc('get_activity_questions', { p_activity_id: act.id })
+          if (!qErr && Array.isArray(qData)) {
+            const rawQuestions = sanitizeQuestionsForCache(qData as any[])
+            const qs: Question[] = []
+            const om: Record<string, Option[]> = {}
+            const aqs: AQ[] = []
+            for (const item of rawQuestions) {
+              qs.push({ id: item.id, type: item.type as QType, text: item.text, score: item.score })
+              om[item.id] = item.options || []
+              aqs.push({ activity_id: act.id, question_id: item.id, position: item.position })
+            }
+            nextQMap[act.id] = { questions: qs, options: om, aq: aqs }
+          }
+        })
+    )
+    setCachedQByAct(nextQMap)
+    setOfflineReady(Object.keys(nextQMap).length > 0)
+    await saveSection<SelfTestCache>('selftest', meId, {
+      activities: sortedActs,
+      weeks: wks,
+      attempts: m,
+      retakes: rm,
+      questionsByActivity: nextQMap,
+    })
+  }, [meId])
 
   const initialLoad = useCallback(async () => {
     if (!supabase) return
@@ -138,7 +217,20 @@ export default function SelfTestTab({ onAttemptSaved }: { onAttemptSaved?: () =>
     setRefreshing(false)
   }, [load, running, mode])
 
-  useEffect(() => { void initialLoad() }, [initialLoad])
+    useEffect(() => {
+    void initialLoad()
+    if (online && meId) void flushOutbox(meId)
+  }, [initialLoad, online, meId])
+
+  useEffect(() => {
+    void refreshOutbox()
+    const onChanged = () => {
+      void refreshOutbox()
+      if (navigator.onLine) void load()
+    }
+    window.addEventListener(OUTBOX_CHANGED_EVENT, onChanged)
+    return () => window.removeEventListener(OUTBOX_CHANGED_EVENT, onChanged)
+  }, [refreshOutbox, load])
 
   async function loadExamData(activityId: string) {
     if (!supabase) return null
@@ -186,8 +278,11 @@ export default function SelfTestTab({ onAttemptSaved }: { onAttemptSaved?: () =>
   async function start(act: Activity) {
     if (!supabase) return
     setError(null)
-    const data = await loadExamData(act.id)
-    if (!data) { setError('تعذّر تحميل الأسئلة.'); return }
+    const data = online ? (await loadExamData(act.id)) ?? cachedQByAct[act.id] ?? null : cachedQByAct[act.id] ?? null
+    if (!data) {
+      setError(online ? 'تعذّر تحميل الأسئلة.' : 'أسئلة هذا النشاط غير محفوظة بعد؛ افتح القائمة متصلًا بالإنترنت مرة واحدة.')
+      return
+    }
     setQuestions(data.questions)
     setOptions(data.options)
     setAq(data.aq)
@@ -195,7 +290,7 @@ export default function SelfTestTab({ onAttemptSaved }: { onAttemptSaved?: () =>
     setOpen({ mcq: true, tf: true, essay_smart: true, essay_reasoning: true })
 
     const existing = attempts[act.id]
-    if (existing) {
+    if (existing && online) {
       const stored = await supabase.from('answers')
         .select('id,question_id,option_id,text_answer,is_correct,awarded_score')
         .eq('attempt_id', existing.id)
@@ -224,7 +319,8 @@ export default function SelfTestTab({ onAttemptSaved }: { onAttemptSaved?: () =>
       }
     } else {
       setMode('edit')
-      setAnswers({})
+      const localDrafts = meId ? (await loadSection<Record<string, Record<string, AnswerState>>>('selftest_drafts', meId))?.data ?? {} : {}
+      setAnswers(localDrafts[act.id] ?? {})
       setReviewAnswers({})
       setNotes({})
     }
@@ -257,6 +353,15 @@ export default function SelfTestTab({ onAttemptSaved }: { onAttemptSaved?: () =>
 
   async function saveDraft(answersState: Record<string, AnswerState>) {
     if (!supabase || !running) return
+    if (meId) {
+      const existingDrafts = (await loadSection<Record<string, Record<string, AnswerState>>>('selftest_drafts', meId))?.data ?? {}
+      await saveSection('selftest_drafts', meId, { ...existingDrafts, [running.id]: answersState })
+    }
+    if (!online) {
+      setSaveStatus('saved')
+      setTimeout(() => setSaveStatus((s) => (s === 'saved' ? 'idle' : s)), 1500)
+      return
+    }
     const list: { question_id: string; option_id?: string; text_answer?: string }[] = []
     for (const q of questions) {
       const a = answersState[q.id]
@@ -303,12 +408,46 @@ export default function SelfTestTab({ onAttemptSaved }: { onAttemptSaved?: () =>
       else if (q.type === 'tf' && a.tf) list.push({ question_id: q.id, text_answer: a.tf })
       else if (q.type.startsWith('essay')) list.push({ question_id: q.id, text_answer: a.text ?? '' })
     }
+    const clientAttemptId = crypto.randomUUID()
+    if (!online && meId) {
+      await enqueueOutbox(meId, {
+        id: clientAttemptId,
+        type: 'selftest_attempt',
+        activityId: running.id,
+        activityTitle: running.title,
+        answers: list,
+        createdAt: new Date().toISOString(),
+        status: 'pending',
+      })
+      setBusy(false)
+      setQueueNotice('⏳ بانتظار الاتصال للتسليم والتصحيح')
+      setRunning(null)
+      setResult(null)
+      return
+    }
+
     const { data, error: rpcErr } = await supabase.rpc('submit_attempt', {
       p_activity_id: running.id, p_answers: list, p_submit: true,
     })
     setBusy(false)
     
     if (rpcErr) {
+      if (meId && (isNetworkError(rpcErr) || !navigator.onLine)) {
+        reportNetworkError()
+        await enqueueOutbox(meId, {
+          id: clientAttemptId,
+          type: 'selftest_attempt',
+          activityId: running.id,
+          activityTitle: running.title,
+          answers: list,
+          createdAt: new Date().toISOString(),
+          status: 'pending',
+        })
+        setQueueNotice('⏳ بانتظار الاتصال للتسليم والتصحيح')
+        setRunning(null)
+        setResult(null)
+        return
+      }
       if (rpcErr.message.includes('already_graded_use_retake_request')) {
         setShowSubmitConfirm(false)
         setError('⚠️ لقد قام الأستاذ بتصحيح اختبارك بالفعل. سيتم الآن عرض إجاباتك ومراجعتها.')
@@ -752,8 +891,8 @@ export default function SelfTestTab({ onAttemptSaved }: { onAttemptSaved?: () =>
                 </div>
               ) : (
                 <div className="mt-3 flex flex-wrap items-center gap-3">
-                  <button className={btnWarning} onClick={handleExport} disabled={busy}>
-                    🖨️ تصدير الأسئلة (يُلغي حق الإعادة)
+                  <button className={btnWarning} onClick={handleExport} disabled={busy || !online} title={!online ? 'يتطلب اتصالًا بالإنترنت' : undefined}>
+                    {online ? '🖨️ تصدير الأسئلة (يُلغي حق الإعادة)' : '🖨️ تصدير الأسئلة (يتطلب إنترنت)'}
                   </button>
                   
                   {hasPendingRetake && (
@@ -769,8 +908,8 @@ export default function SelfTestTab({ onAttemptSaved }: { onAttemptSaved?: () =>
                   )}
 
                   {!hasPendingRetake && (
-                    <button className={btn} onClick={() => openRetakeModal(running, at.id)}>
-                      طلب إعادة
+                    <button className={btn} disabled={!online} title={!online ? 'يتطلب اتصالًا بالإنترنت' : undefined} onClick={() => openRetakeModal(running, at.id)}>
+                      {online ? 'طلب إعادة' : 'طلب إعادة (يتطلب إنترنت)'}
                     </button>
                   )}
                 </div>
@@ -865,6 +1004,7 @@ export default function SelfTestTab({ onAttemptSaved }: { onAttemptSaved?: () =>
           <div>
             <h2 className="text-3xl font-bold">اختبر نفسك</h2>
             <p className="mt-1 text-base text-white/85">اختبر فهمك لدروس الأسابيع المنشورة.</p>
+            {offlineReady && <p className="mt-2 inline-block rounded-lg bg-white/20 px-2.5 py-0.5 text-xs font-semibold">✅ محفوظ للعمل دون إنترنت</p>}
           </div>
           <button
             className="rounded-xl bg-white px-6 py-3 text-base font-bold text-primary shadow-md transition hover:bg-primary-soft disabled:opacity-60"
@@ -881,7 +1021,53 @@ export default function SelfTestTab({ onAttemptSaved }: { onAttemptSaved?: () =>
         </div>
       </section>
 
+      {queueNotice && <p className="rounded-xl border border-warning bg-warning-soft p-3 text-sm font-bold text-ink">{queueNotice}</p>}
       {error && <p className="rounded-xl bg-error-soft p-3 text-base font-semibold text-error">{error}</p>}
+
+      {queuedSelfTests.length > 0 && (
+        <section className={card + ' space-y-2 border-warning bg-warning-soft/30'}>
+          <h3 className="text-sm font-bold text-ink">تسليمات بانتظار الاتصال ({queuedSelfTests.length})</h3>
+          {queuedSelfTests.map((qItem) => (
+            <div key={qItem.id} className="space-y-2 rounded-xl border border-light-blue bg-white p-3 text-sm">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-primary">{qItem.activityTitle}</span>
+                {qItem.status === 'pending' ? (
+                  <span className="rounded-full bg-warning-soft px-2.5 py-0.5 text-xs font-bold text-ink">⏳ بانتظار الاتصال للتسليم والتصحيح</span>
+                ) : (
+                  <span className="rounded-full bg-error-soft px-2.5 py-0.5 text-xs font-bold text-error">❌ فشل التسليم</span>
+                )}
+              </div>
+              {qItem.status === 'failed' && (
+                <p className="text-xs font-semibold text-error">{qItem.error || 'تعذّر التسليم'}</p>
+              )}
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setViewingQueuedId(viewingQueuedId === qItem.id ? null : qItem.id)}
+                  className="rounded-lg border border-light-blue px-2.5 py-1 font-semibold text-ink"
+                >
+                  {viewingQueuedId === qItem.id ? 'إخفاء إجاباتي' : `عرض إجاباتي (${qItem.answers.length})`}
+                </button>
+                {qItem.status === 'failed' && (
+                  <>
+                    <button type="button" disabled={!online} onClick={() => void retryOutboxItem(meId, qItem.id)} className="rounded-lg bg-primary px-2.5 py-1 font-bold text-white disabled:opacity-50">إعادة</button>
+                    <button type="button" onClick={() => void removeOutboxItem(meId, qItem.id)} className="rounded-lg border border-error px-2.5 py-1 font-bold text-error">حذف</button>
+                  </>
+                )}
+              </div>
+              {viewingQueuedId === qItem.id && (
+                <ul className="space-y-1 rounded-lg bg-bg p-2 text-xs text-ink">
+                  {qItem.answers.map((a, i) => (
+                    <li key={a.question_id}>
+                      <b>سؤال {i + 1}:</b> {a.text_answer ? a.text_answer : a.option_id ? 'تم اختيار إجابة' : '—'}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          ))}
+        </section>
+      )}
 
       <section className={card}>
         <div className="mb-3 flex items-center justify-between">
@@ -952,14 +1138,14 @@ export default function SelfTestTab({ onAttemptSaved }: { onAttemptSaved?: () =>
                     {isDraft && (
                       <>
                         <button className={btn} onClick={() => void start(a)}>متابعة</button>
-                        <button className={btnDanger} onClick={() => void retakeMyself(a)} disabled={busy}>إعادة</button>
+                        <button className={btnDanger} onClick={() => void retakeMyself(a)} disabled={busy || !online} title={!online ? 'يتطلب اتصالًا بالإنترنت' : undefined}>إعادة</button>
                       </>
                     )}
 
                     {isSubmitted && (
                       <>
                         <button className={btn} onClick={() => void start(a)}>تعديل الإجابات</button>
-                        <button className={btnDanger} onClick={() => void retakeMyself(a)} disabled={busy}>إعادة</button>
+                        <button className={btnDanger} onClick={() => void retakeMyself(a)} disabled={busy || !online} title={!online ? 'يتطلب اتصالًا بالإنترنت' : undefined}>إعادة</button>
                       </>
                     )}
 
@@ -967,7 +1153,7 @@ export default function SelfTestTab({ onAttemptSaved }: { onAttemptSaved?: () =>
                       <>
                         <button className={btnOutline} onClick={() => void start(a)}>عرض إجاباتي</button>
                         {!hasPendingRetake && (
-                          <button className={btn} onClick={() => openRetakeModal(a, at!.id)}>
+                          <button className={btn} disabled={!online} title={!online ? 'يتطلب اتصالًا بالإنترنت' : undefined} onClick={() => openRetakeModal(a, at!.id)}>
                             {retake?.status === 'rejected' ? 'طلب إعادة جديد' : 'طلب إعادة'}
                           </button>
                         )}
