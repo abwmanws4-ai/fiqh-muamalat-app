@@ -1,6 +1,7 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core'
 import { Directory, Filesystem } from '@capacitor/filesystem'
 import { FileOpener } from '@capacitor-community/file-opener'
+import { isNetworkError, isOnlineNow, reportNetworkError, reportNetworkSuccess } from './useOnline'
 
 const META_KEY = 'fiqh_offline_files_meta_v1'
 
@@ -9,6 +10,27 @@ export interface OfflineFileMeta {
   fileName: string
   localUri: string
   savedAt: number
+  size?: number
+}
+
+export interface BulkMaterialItem {
+  id: string
+  title: string
+  kind: 'slides' | 'document' | 'link'
+}
+
+export interface SaveAllProgress {
+  current: number
+  total: number
+  title: string
+}
+
+export interface SaveAllResult {
+  saved: number
+  skipped: number
+  failed: { title: string; reason: string }[]
+  stoppedByOffline?: boolean
+  cancelled?: boolean
 }
 
 export function isNativeAndroid(): boolean {
@@ -62,6 +84,22 @@ function saveFilesMap(map: Record<string, OfflineFileMeta>): void {
   }
 }
 
+/** يتحقق من وجود الملف فعليًا على الجهاز، وإن كان مفقودًا يحذف سجله */
+export async function verifyOfflineFileExists(materialId: string): Promise<boolean> {
+  const map = getSavedFilesMap()
+  const meta = map[materialId]
+  if (!meta) return false
+  if (!isNativeAndroid()) return true
+  try {
+    await Filesystem.stat({ path: meta.fileName, directory: Directory.Data })
+    return true
+  } catch {
+    delete map[materialId]
+    saveFilesMap(map)
+    return false
+  }
+}
+
 export async function downloadMaterialOffline(
   materialId: string,
   title: string,
@@ -81,19 +119,29 @@ export async function downloadMaterialOffline(
 
   let data = ''
   let problem = ''
+  let sawNetworkError = false
   for (const url of candidates) {
-    const response = await CapacitorHttp.get({ url, responseType: 'blob' })
-    if (response.status < 200 || response.status >= 300 || !response.data) {
-      problem = `فشل تنزيل الملف (${title}) — رمز الحالة: ${response.status}`
-    } else if (/^(PCFET0|PCFkb2|PGh0bW|PEhUTU)/.test(String(response.data))) {
-      // صفحة HTML (تسجيل دخول أو تأكيد) ليست ملف الدرس
-      problem = `الرابط أعاد صفحة ويب لا ملفًا (${title})`
-    } else {
-      data = String(response.data)
-      break
+    try {
+      const response = await CapacitorHttp.get({ url, responseType: 'blob' })
+      if (response.status < 200 || response.status >= 300 || !response.data) {
+        problem = `فشل تنزيل الملف (${title}) — رمز الحالة: ${response.status}`
+      } else if (/^(PCFET0|PCFkb2|PGh0bW|PEhUTU)/.test(String(response.data))) {
+        // صفحة HTML (تسجيل دخول أو تأكيد) ليست ملف الدرس
+        problem = `الرابط أعاد صفحة ويب لا ملفًا (${title})`
+      } else {
+        data = String(response.data)
+        reportNetworkSuccess()
+        break
+      }
+    } catch (err) {
+      if (isNetworkError(err) || !navigator.onLine) sawNetworkError = true
+      problem = err instanceof Error ? err.message : `خطأ شبكة أثناء تنزيل (${title})`
     }
   }
-  if (!data) throw new Error(problem)
+  if (!data) {
+    if (sawNetworkError) reportNetworkError()
+    throw new Error(problem || `فشل تنزيل الملف (${title})`)
+  }
 
   const writeRes = await Filesystem.writeFile({
     path: fileName,
@@ -102,17 +150,84 @@ export async function downloadMaterialOffline(
     recursive: true,
   })
 
+  let size: number | undefined
+  try {
+    const st = await Filesystem.stat({ path: fileName, directory: Directory.Data })
+    size = st.size
+  } catch {
+    size = Math.floor((data.length * 3) / 4)
+  }
+
   const meta: OfflineFileMeta = {
     id: materialId,
     fileName,
     localUri: writeRes.uri,
     savedAt: Date.now(),
+    size,
   }
 
   const map = getSavedFilesMap()
   map[materialId] = meta
   saveFilesMap(map)
   return meta
+}
+
+/** حفظ جميع ملفات المقرر بالتتابع مع تخطي الروابط والمحفوظ فعليًا */
+export async function saveAllMaterials<T extends BulkMaterialItem>(
+  materials: T[],
+  getSrc: (m: T) => string | null | undefined,
+  onProgress: (p: SaveAllProgress) => void,
+  shouldCancel: () => boolean
+): Promise<SaveAllResult> {
+  const result: SaveAllResult = { saved: 0, skipped: 0, failed: [] }
+  const total = materials.length
+
+  for (let i = 0; i < total; i++) {
+    if (shouldCancel()) {
+      result.cancelled = true
+      break
+    }
+    if (!isOnlineNow()) {
+      result.stoppedByOffline = true
+      break
+    }
+
+    const m = materials[i]
+    onProgress({ current: i + 1, total, title: m.title })
+
+    if (m.kind === 'link') {
+      result.skipped++
+      continue
+    }
+
+    try {
+      const exists = await verifyOfflineFileExists(m.id)
+      if (exists) {
+        result.skipped++
+        continue
+      }
+
+      const src = getSrc(m)
+      if (!src) {
+        result.failed.push({ title: m.title, reason: 'لا يوجد رابط تنزيل متاح' })
+        continue
+      }
+
+      await downloadMaterialOffline(m.id, m.title, src)
+      result.saved++
+    } catch (err) {
+      if (!isOnlineNow() || isNetworkError(err)) {
+        reportNetworkError()
+        result.failed.push({ title: m.title, reason: 'انقطع الاتصال' })
+        result.stoppedByOffline = true
+        break
+      }
+      const reason = err instanceof Error ? err.message : 'تعذّر حفظ الملف'
+      result.failed.push({ title: m.title, reason })
+    }
+  }
+
+  return result
 }
 
 const MIME: Record<string, string> = {

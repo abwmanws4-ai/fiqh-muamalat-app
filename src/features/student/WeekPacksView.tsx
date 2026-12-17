@@ -1,8 +1,19 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { supabase } from '../../lib/supabase'
 import { loadCache, saveCache } from '../../lib/offlineDb'
 import OfflineBanner from '../../components/OfflineBanner'
-import { downloadMaterialOffline, openOfflineFile, getSavedFilesMap, isNativeAndroid, removeOfflineFile, type OfflineFileMeta } from '../../lib/offlineFiles'
+import {
+  downloadMaterialOffline,
+  openOfflineFile,
+  getSavedFilesMap,
+  isNativeAndroid,
+  removeOfflineFile,
+  saveAllMaterials,
+  type OfflineFileMeta,
+  type SaveAllProgress,
+  type SaveAllResult,
+} from '../../lib/offlineFiles'
+import { isNetworkError, reportNetworkError, reportNetworkSuccess, useOnline } from '../../lib/useOnline'
 import { card } from '../../components/ui'
 
 interface Week { id: string; number: number; title: string; summary: string | null }
@@ -63,9 +74,22 @@ export default function WeekPacksView() {
   const [offlineMsg, setOfflineMsg] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [syncError, setSyncError] = useState<string | null>(null)
+  const online = useOnline()
+  const [bulkRunning, setBulkRunning] = useState(false)
+  const [bulkProgress, setBulkProgress] = useState<SaveAllProgress | null>(null)
+  const [bulkResult, setBulkResult] = useState<SaveAllResult | null>(null)
+  const [bulkError, setBulkError] = useState<string | null>(null)
+  const cancelBulkRef = useRef(false)
 
-  const syncData = useCallback(async (forceRefresh = false) => {
-    if (!supabase) return
+  interface SyncResult {
+    ok: boolean
+    materials?: Material[]
+    viewUrls?: Record<string, string | null>
+    downloadUrls?: Record<string, string | null>
+  }
+
+  const syncData = useCallback(async (forceRefresh = false): Promise<SyncResult> => {
+    if (!supabase) return { ok: false }
     interface WeekPacksCache {
       weeks: Week[]
       lessons: Lesson[]
@@ -99,7 +123,7 @@ export default function WeekPacksView() {
         setSyncError('أنت غير متصل بالإنترنت حاليًا — يتم عرض آخر نسخة محفوظة.')
       }
       setRefreshing(false)
-      return
+      return { ok: false }
     }
 
     try {
@@ -112,7 +136,7 @@ export default function WeekPacksView() {
         } else {
           setSyncError('تعذّر الاتصال بالخادم — يتم عرض آخر نسخة محفوظة.')
         }
-        return
+        return { ok: false }
       }
 
       const [w, l, m] = await Promise.all([
@@ -121,7 +145,9 @@ export default function WeekPacksView() {
         supabase.from('materials').select('id,week_id,lesson_id,title,kind,view_path,download_path,url,position').order('position'),
       ])
       if (w.error || l.error || m.error) {
-        const msg = w.error?.message || l.error?.message || m.error?.message || 'خطأ غير معروف'
+        const firstErr = w.error ?? l.error ?? m.error
+        if (isNetworkError(firstErr)) reportNetworkError()
+        const msg = firstErr?.message || 'خطأ غير معروف'
         if (!cached) {
           setError('تعذّر تحميل المحتوى: ' + msg)
           setLoading(false)
@@ -129,8 +155,9 @@ export default function WeekPacksView() {
           setSyncError('تعذّر تحديث الدروس من الخادم: ' + msg)
         }
         setRefreshing(false)
-        return
+        return { ok: false }
       }
+      reportNetworkSuccess()
 
       const nextWeeks = (w.data ?? []) as Week[]
       const nextLessons = (l.data ?? []) as Lesson[]
@@ -199,7 +226,9 @@ export default function WeekPacksView() {
         downloadUrls: nextDownload,
       })
       setLastSynced(syncedAt)
+      return { ok: true, materials: mats, viewUrls: nextView, downloadUrls: nextDownload }
     } catch (err) {
+      if (isNetworkError(err)) reportNetworkError()
       const msg = err instanceof Error ? err.message : 'تعذّر الاتصال بالخادم'
       if (!cached) {
         setError('تعذّر الاتصال بالخادم ولا توجد دروس محفوظة محليًا بعد.')
@@ -207,6 +236,7 @@ export default function WeekPacksView() {
       } else {
         setSyncError('تعذّر تحديث الدروس: ' + msg)
       }
+      return { ok: false }
     } finally {
       setRefreshing(false)
     }
@@ -270,6 +300,36 @@ export default function WeekPacksView() {
     setOfflineMsg(`🗑 تم حذف النسخة المحلية من «${m.title}».`)
   }
 
+  async function handleSaveAll() {
+    if (!online) {
+      setBulkError('يتطلب اتصالًا بالإنترنت.')
+      return
+    }
+    cancelBulkRef.current = false
+    setBulkRunning(true)
+    setBulkProgress(null)
+    setBulkResult(null)
+    setBulkError(null)
+
+    const refreshed = await syncData(true)
+    if (!refreshed.ok || !refreshed.materials || !refreshed.viewUrls || !refreshed.downloadUrls) {
+      setBulkError('تعذّر تجديد روابط الملفات من الخادم. تأكد من الاتصال بالإنترنت وحاول مرة أخرى.')
+      setBulkRunning(false)
+      return
+    }
+
+    const res = await saveAllMaterials(
+      refreshed.materials,
+      (m) => refreshed.downloadUrls![m.id] ?? refreshed.viewUrls![m.id],
+      (p) => setBulkProgress(p),
+      () => cancelBulkRef.current
+    )
+    setSavedFiles(getSavedFilesMap())
+    setBulkResult(res)
+    setBulkProgress(null)
+    setBulkRunning(false)
+  }
+
   if (loading) return <section className={card}><p className="text-ink-muted text-lg">جارٍ التحميل...</p></section>
   if (error) return <section className={card}><p className="text-sm font-semibold text-error">{error}</p></section>
   if (weeks.length === 0) return <section className={card}><p className="text-ink-muted">لم يُنشر أي أسبوع بعد.</p></section>
@@ -295,15 +355,81 @@ export default function WeekPacksView() {
       )}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-2xl font-bold text-primary">📚 دروس الأسابيع</h2>
-        <button
-          type="button"
-          disabled={refreshing}
-          onClick={() => void syncData(true)}
-          className="rounded-xl border border-primary bg-white px-4 py-2 text-sm font-semibold text-primary shadow-sm transition hover:bg-primary-soft disabled:opacity-50"
-        >
-          {refreshing ? '⏳ جارٍ التحديث...' : '🔄 تحديث الدروس'}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {isNativeAndroid() && (
+            <div className="flex flex-col items-end gap-1">
+              <button
+                type="button"
+                disabled={!online || bulkRunning || refreshing}
+                onClick={() => void handleSaveAll()}
+                className="rounded-xl bg-secondary px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-secondary-hover disabled:opacity-50"
+              >
+                {bulkRunning ? '⏳ جارٍ حفظ الملفات...' : '⬇ حفظ كل ملفات المقرر'}
+              </button>
+              {!online && <span className="text-xs text-ink-muted">يتطلب اتصالًا بالإنترنت</span>}
+            </div>
+          )}
+          <button
+            type="button"
+            disabled={refreshing || bulkRunning}
+            onClick={() => void syncData(true)}
+            className="rounded-xl border border-primary bg-white px-4 py-2 text-sm font-semibold text-primary shadow-sm transition hover:bg-primary-soft disabled:opacity-50"
+          >
+            {refreshing ? '⏳ جارٍ التحديث...' : '🔄 تحديث الدروس'}
+          </button>
+        </div>
       </div>
+
+      {isNativeAndroid() && bulkRunning && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-secondary/30 bg-secondary-soft/40 px-4 py-3 text-sm">
+          <div>
+            <div className="font-bold text-secondary">
+              {bulkProgress
+                ? `تقدم: ${bulkProgress.current} من ${bulkProgress.total}`
+                : 'جارٍ تحديث روابط الملفات...'}
+            </div>
+            {bulkProgress && (
+              <div className="mt-0.5 text-xs text-ink-muted">{bulkProgress.title}</div>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => { cancelBulkRef.current = true }}
+            className="rounded-lg border border-error bg-white px-3 py-1.5 text-xs font-semibold text-error hover:bg-error-soft"
+          >
+            إيقاف
+          </button>
+        </div>
+      )}
+
+      {isNativeAndroid() && bulkError && (
+        <div className="rounded-xl border border-error/40 bg-error-soft px-4 py-3 text-sm font-semibold text-error">
+          ❌ {bulkError}
+        </div>
+      )}
+
+      {isNativeAndroid() && bulkResult && (
+        <div className="space-y-2 rounded-xl border border-light-blue bg-white p-4 text-sm shadow-sm">
+          {bulkResult.stoppedByOffline && (
+            <p className="font-bold text-error">📡 انقطع الاتصال — تم الاحتفاظ بما حُفظ قبل الانقطاع.</p>
+          )}
+          {bulkResult.cancelled && (
+            <p className="font-bold text-ink">⏹ تم إيقاف الحفظ — تم الاحتفاظ بما حُفظ.</p>
+          )}
+          <p className="font-semibold text-ink">
+            ✅ حُفظ: {bulkResult.saved} | ⏭ تُخطي (محفوظ أو رابط): {bulkResult.skipped} | ❌ فشل: {bulkResult.failed.length}
+          </p>
+          {bulkResult.failed.length > 0 && (
+            <ul className="list-disc space-y-1 ps-5 text-xs text-error">
+              {bulkResult.failed.map((f, idx) => (
+                <li key={idx}>
+                  <span className="font-bold">{f.title}:</span> {f.reason}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
 
       {weeks.map((w) => {
         const wLessons = lessons.filter((l) => l.week_id === w.id)

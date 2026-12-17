@@ -20,6 +20,10 @@ export function reportNetworkSuccess(): void {
   if (networkFailed) { networkFailed = false; emit() }
 }
 
+export function isOnlineNow(): boolean {
+  return navigator.onLine && !networkFailed
+}
+
 export function useOnline(): boolean {
   const [online, setOnline] = useState(() => navigator.onLine && !networkFailed)
   useEffect(() => {
