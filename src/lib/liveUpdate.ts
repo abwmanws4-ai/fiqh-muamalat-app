@@ -44,3 +44,4 @@ export async function applyUpdate(info: UpdateInfo): Promise<void> {
   })
   await CapacitorUpdater.set({ id: bundle.id })
 }
+// trial channel test
