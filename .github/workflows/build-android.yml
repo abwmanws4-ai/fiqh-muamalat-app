@@ -8,6 +8,8 @@ on:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,6 +30,7 @@ jobs:
 
       - name: Build web app
         env:
+          VITE_BUILD: ${{ github.run_number }}
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
           VITE_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
@@ -43,9 +46,24 @@ jobs:
 
       - name: Build Debug APK
         run: |
+          sed -i "s/versionCode 1$/versionCode ${{ github.run_number }}/; s/versionName \"1.0\"/versionName \"1.0.${{ github.run_number }}\"/" android/app/build.gradle
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug
+
+      - name: Sign APK with permanent key
+        env:
+          KEY_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEY_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEY_B64" ]; then
+            echo "::warning::No permanent signing key yet. Do not distribute this APK to students."
+            exit 0
+          fi
+          echo "$KEY_B64" | base64 -d > "$RUNNER_TEMP/key.p12"
+          ALIAS=$(keytool -J-Duser.language=en -list -v -keystore "$RUNNER_TEMP/key.p12" -storetype PKCS12 -storepass:env KEY_PASS | grep -m1 'Alias name:' | sed 's/Alias name: //')
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" sign --ks "$RUNNER_TEMP/key.p12" --ks-type PKCS12 --ks-key-alias "$ALIAS" --ks-pass env:KEY_PASS android/app/build/outputs/apk/debug/app-debug.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
@@ -54,3 +72,17 @@ jobs:
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish live update
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ZIP="bundle-${{ github.run_number }}.zip"
+          (cd dist && zip -qr "../$ZIP" .)
+          SUM=$(sha256sum "$ZIP" | cut -d' ' -f1)
+          LEVEL=$(sed -n 's/^export const NATIVE_LEVEL = \([0-9]*\).*/\1/p' src/lib/liveUpdate.ts)
+          printf '{"build":%s,"native":%s,"url":"https://github.com/%s/releases/download/live/%s","checksum":"%s"}' \
+            "${{ github.run_number }}" "$LEVEL" "$GITHUB_REPOSITORY" "$ZIP" "$SUM" > update.json
+          gh release view live >/dev/null 2>&1 || gh release create live --prerelease --title "Live update" --notes "Web bundle for in-app updates"
+          gh release upload live "$ZIP" update.json --clobber
