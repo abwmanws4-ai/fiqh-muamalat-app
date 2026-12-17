@@ -1,4 +1,3 @@
-import { clearCache } from '../lib/offlineDb'
 import type { ReactNode } from 'react'
 import { useAuth } from '../app/auth-context'
 import ChangeOwnPassword from './ChangeOwnPassword'
@@ -56,7 +55,10 @@ export default function AppShell({ tabs, current, onChange, children }: Props) {
             <button
               type="button"
               onClick={async () => {
-                await clearCache('week_packs_v1')
+                if (!navigator.onLine) {
+                  window.alert('التحديث يحتاج إلى اتصال بالإنترنت.')
+                  return
+                }
                 if ('caches' in window) {
                   const keys = await caches.keys()
                   await Promise.all(keys.map((k) => caches.delete(k)))

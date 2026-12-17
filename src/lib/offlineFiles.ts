@@ -1,5 +1,6 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core'
 import { Directory, Filesystem } from '@capacitor/filesystem'
+import { FileOpener } from '@capacitor-community/file-opener'
 
 const META_KEY = 'fiqh_offline_files_meta_v1'
 
@@ -71,6 +72,11 @@ export async function downloadMaterialOffline(
     throw new Error(`فشل تنزيل الملف (${title}) — رمز الحالة: ${response.status}`)
   }
 
+  // صفحة HTML (مثل صفحة تأكيد Google Drive) ليست ملف الدرس
+  if (/^(PCFET0|PCFkb2|PGh0bW|PEhUTU)/.test(String(response.data))) {
+    throw new Error(`الرابط أعاد صفحة ويب لا ملفًا (${title})`)
+  }
+
   const writeRes = await Filesystem.writeFile({
     path: fileName,
     data: String(response.data),
@@ -91,22 +97,45 @@ export async function downloadMaterialOffline(
   return meta
 }
 
-export async function getOfflineFileUrl(materialId: string): Promise<string | null> {
-  const map = getSavedFilesMap()
-  const meta = map[materialId]
-  if (!meta) return null
+const MIME: Record<string, string> = {
+  pdf: 'application/pdf',
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+}
 
-  if (!isNativeAndroid()) return null
+/**
+ * يفتح النسخة المحفوظة بتطبيق مثبّت على الهاتف.
+ * الملفات القديمة حُفظت كلها بامتداد ‎.pdf، لذلك يُحدَّد النوع الحقيقي من المسار الأصلي أو من محتوى الملف
+ * ثم تُنسخ نسخة مؤقتة بالامتداد الصحيح دون إعادة تنزيل.
+ */
+export async function openOfflineFile(materialId: string, sourcePath: string, isSlides: boolean): Promise<void> {
+  const meta = getSavedFilesMap()[materialId]
+  if (!meta) throw new Error('الملف غير محفوظ')
 
-  try {
-    const uriRes = await Filesystem.getUri({
-      path: meta.fileName,
-      directory: Directory.Data,
-    })
-    return Capacitor.convertFileSrc(uriRes.uri)
-  } catch {
-    return null
+  let ext = sourcePath.split('?')[0].split('.').pop()?.toLowerCase() ?? ''
+  if (!MIME[ext]) {
+    const { data } = await Filesystem.readFile({ path: meta.fileName, directory: Directory.Data })
+    const head = String(data).slice(0, 8)
+    if (head.startsWith('UEsDB')) ext = isSlides ? 'pptx' : 'docx'
+    else if (head.startsWith('0M8R4')) ext = isSlides ? 'ppt' : 'doc'
+    else ext = 'pdf'
   }
+
+  const target = meta.fileName.replace(/^materials\//, '').replace(/\.[^.]+$/, '') + '.' + ext
+  const { uri } = await Filesystem.copy({
+    from: meta.fileName,
+    directory: Directory.Data,
+    to: target,
+    toDirectory: Directory.Cache,
+  })
+  await FileOpener.open({ filePath: uri, contentType: MIME[ext] })
 }
 
 export async function removeOfflineFile(materialId: string): Promise<void> {

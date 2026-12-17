@@ -6,3 +6,4 @@ _backups/
 .env.local
 android/app/build/
 android/.gradle/
+_archive/

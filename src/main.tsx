@@ -1,4 +1,5 @@
 import { StrictMode } from 'react'
+import { Capacitor } from '@capacitor/core'
 import { createRoot } from 'react-dom/client'
 import '@fontsource/ibm-plex-sans-arabic/400.css'
 import '@fontsource/ibm-plex-sans-arabic/500.css'
@@ -16,7 +17,10 @@ createRoot(document.getElementById('root')!).render(
   </StrictMode>,
 )
 
-if ('serviceWorker' in navigator && import.meta.env.PROD) {
+// داخل تطبيق الأندرويد الملفات محلية أصلًا، وعامل الخدمة يعترض طلباتها
+if (Capacitor.isNativePlatform() && 'serviceWorker' in navigator) {
+  void navigator.serviceWorker.getRegistrations().then((list) => list.forEach((r) => r.unregister()))
+} else if ('serviceWorker' in navigator && import.meta.env.PROD) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js').catch(() => {})
   })

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { supabase } from '../../lib/supabase'
-import { clearCache, loadCache, saveCache } from '../../lib/offlineDb'
+import { loadCache, saveCache } from '../../lib/offlineDb'
 import OfflineBanner from '../../components/OfflineBanner'
-import { downloadMaterialOffline, getOfflineFileUrl, getSavedFilesMap, isNativeAndroid, removeOfflineFile, type OfflineFileMeta } from '../../lib/offlineFiles'
+import { downloadMaterialOffline, openOfflineFile, getSavedFilesMap, isNativeAndroid, removeOfflineFile, type OfflineFileMeta } from '../../lib/offlineFiles'
 import { card } from '../../components/ui'
 
 interface Week { id: string; number: number; title: string; summary: string | null }
@@ -77,10 +77,10 @@ export default function WeekPacksView() {
     if (forceRefresh) {
       setRefreshing(true)
       setSyncError(null)
-      await clearCache('week_packs_v1')
     }
 
-    const cached = forceRefresh ? null : await loadCache<WeekPacksCache>('week_packs_v1')
+    // لا يُمسح الكاش قبل نجاح الجلب، حتى لا تضيع الدروس المحفوظة عند انقطاع الشبكة
+    const cached = await loadCache<WeekPacksCache>('week_packs_v1')
     if (cached) {
       setWeeks(cached.data.weeks)
       setLessons(cached.data.lessons)
@@ -103,6 +103,18 @@ export default function WeekPacksView() {
     }
 
     try {
+      // دون جلسة صالحة تعيد القاعدة قوائم فارغة، فلا نكتبها فوق الكاش
+      const { data: auth } = await supabase.auth.getSession()
+      if (!auth.session) {
+        if (!cached) {
+          setError('تعذّر الاتصال بالخادم ولا توجد دروس محفوظة محليًا بعد.')
+          setLoading(false)
+        } else {
+          setSyncError('تعذّر الاتصال بالخادم — يتم عرض آخر نسخة محفوظة.')
+        }
+        return
+      }
+
       const [w, l, m] = await Promise.all([
         supabase.from('weeks').select('id,number,title,summary').order('number'),
         supabase.from('lessons').select('id,week_id,title,body,position').order('position'),
@@ -205,15 +217,31 @@ export default function WeekPacksView() {
   }, [syncData])
 
   async function openViewer(m: Material) {
-    const localUrl = await getOfflineFileUrl(m.id)
-    if (localUrl) {
-      setViewing({ material: m, url: localUrl, downloadUrl: localUrl })
+    const view = viewUrls[m.id]
+    const path = m.view_path ?? m.download_path ?? ''
+
+    if (isNativeAndroid() && savedFiles[m.id]) {
+      setOfflineMsg(null)
+      try {
+        await openOfflineFile(m.id, path, m.kind === 'slides')
+      } catch {
+        if (view && navigator.onLine) {
+          setOfflineMsg('تعذّر فتح النسخة المحفوظة، فُتحت النسخة السحابية.')
+          window.open(view, '_blank', 'noopener,noreferrer')
+        } else {
+          setOfflineMsg('❌ تعذّر فتح الملف. تأكد من وجود تطبيق على الهاتف يقرأ PDF أو Office.')
+        }
+      }
       return
     }
-    const view = viewUrls[m.id]
+
     if (!view) return
-    const dl = downloadUrls[m.id] ?? view
-    setViewing({ material: m, url: view, downloadUrl: dl })
+    // عارض أندرويد المدمج لا يعرض PDF
+    if (isNativeAndroid() && extFromPath(path) === 'pdf') {
+      window.open(view, '_blank', 'noopener,noreferrer')
+      return
+    }
+    setViewing({ material: m, url: view, downloadUrl: downloadUrls[m.id] ?? view })
   }
 
   async function handleSaveOffline(m: Material) {
@@ -450,8 +478,8 @@ function MaterialGroup({ title, items, viewUrls, downloadUrls, savedFiles, downl
           const isExternal = m.kind === 'link' || !!extUrl
           const canSaveOffline = m.kind !== 'link' && !!(dl ?? view)
           return (
-            <li key={m.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-light-blue p-3 transition hover:border-primary/40 hover:shadow-sm">
-              <div className="min-w-0 flex-1">
+            <li key={m.id} className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between rounded-lg border border-light-blue p-3 transition hover:border-primary/40 hover:shadow-sm">
+              <div className="min-w-0 sm:flex-1">
                 <div className="flex flex-wrap items-center gap-2 font-semibold text-ink">
                   <span>
                     {m.kind === 'link' && '🔗 '}{m.kind === 'slides' && '📊 '}{m.kind === 'document' && '📄 '}

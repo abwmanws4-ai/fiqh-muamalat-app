@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
-import { type Session } from '@supabase/supabase-js'
+import { isAuthRetryableFetchError, type Session } from '@supabase/supabase-js'
 import { supabase } from '../lib/supabase'
+import { forgetProfile, readProfile, rememberProfile, removeStoredSession } from '../lib/offlineAuth'
 import { arabicAuthError } from '../lib/authErrors'
 import type { Profile } from '../types'
 import { AuthContext } from './auth-context'
@@ -28,17 +29,36 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [profile, setProfile] = useState<Profile | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [reloadTick, setReloadTick] = useState(0)
+  // نسخة محلية من ملف آخر مستخدم سجّل دخوله، تسمح بالدخول دون إنترنت
+  const [cachedProfile, setCachedProfile] = useState<Profile | null>(readProfile)
+
+  const forget = useCallback(() => {
+    forgetProfile()
+    setCachedProfile(null)
+    setProfile(null)
+  }, [])
+
+  useEffect(() => {
+    const retry = () => setReloadTick((n) => n + 1)
+    window.addEventListener('online', retry)
+    return () => window.removeEventListener('online', retry)
+  }, [])
 
   // 1) متابعة الجلسة
   useEffect(() => {
     if (!supabase) return
-    supabase.auth.getSession().then(({ data }) => {
+    supabase.auth.getSession().then(({ data, error }) => {
+      // لا جلسة والسبب ليس انقطاع الشبكة: المستخدم خارج فعلًا
+      if (!data.session && !(error && isAuthRetryableFetchError(error))) forget()
       setSession(data.session)
       setSessionLoading(false)
     })
-    const { data } = supabase.auth.onAuthStateChange((_event, next) => setSession(next))
+    const { data } = supabase.auth.onAuthStateChange((event, next) => {
+      if (event === 'SIGNED_OUT') forget()
+      setSession(next)
+    })
     return () => data.subscription.unsubscribe()
-  }, [])
+  }, [forget])
 
   // 2) تحميل الملف والدور من القاعدة. القراءة محكومة بسياسات RLS.
   const userId = session?.user.id ?? null
@@ -53,6 +73,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .maybeSingle()
       .then(async ({ data, error }) => {
         if (cancelled) return
+        // خطأ اتصال مع وجود نسخة محلية: نبقى داخل التطبيق ولا نسجّل الخروج
+        if (error && readProfile()?.id === userId) return
         let problem: string | null = null
         if (error) problem = 'تعذّر تحميل بيانات الحساب. حاول مرة أخرى.'
         else if (!data) problem = 'هذا الحساب غير مسجَّل في المنصة. تواصل مع الأستاذ.'
@@ -65,6 +87,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
         setNotice(null)
         setProfile(data as Profile)
+        rememberProfile(data as Profile)
+        setCachedProfile(data as Profile)
       })
     return () => {
       cancelled = true
@@ -138,15 +162,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signOut = useCallback(async () => {
     if (!supabase) return
-    const { error } = await supabase.auth.signOut()
-    // عند فشل الشبكة لا تُحذف الجلسة المحلية تلقائيًا، فنحذفها يدويًا.
-    if (error) await supabase.auth.signOut({ scope: 'local' })
-    setProfile(null)
-  }, [])
+    if (navigator.onLine) await supabase.auth.signOut()
+    // دون إنترنت قد تبقى الجلسة مخزّنة، فنحذفها يدويًا في كل الأحوال
+    removeStoredSession()
+    setSession(null)
+    forget()
+  }, [forget])
 
   // الملف يُعدّ صالحًا فقط إن كان لمستخدم الجلسة الحالية.
-  const currentProfile = userId && profile?.id === userId ? profile : null
-  const loading = sessionLoading || (userId !== null && currentProfile === null)
+  // دون جلسة (انتهت صلاحيتها ولا إنترنت) تُستخدم النسخة المحلية
+  const currentProfile = userId
+    ? [profile, cachedProfile].find((p) => p?.id === userId) ?? null
+    : cachedProfile
+  const loading = currentProfile === null && (sessionLoading || userId !== null)
 
   return (
     <AuthContext.Provider

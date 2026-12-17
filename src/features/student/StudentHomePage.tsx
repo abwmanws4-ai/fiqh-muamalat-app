@@ -90,6 +90,13 @@ export default function StudentHomePage() {
     }
 
     try {
+      // دون جلسة صالحة تعيد القاعدة قوائم فارغة، فلا نكتبها فوق الكاش
+      const { data: auth } = await supabase.auth.getSession()
+      if (!auth.session) {
+        if (!cached) setError('تعذّر الاتصال بالخادم ولا توجد بيانات محفوظة محليًا بعد.')
+        return
+      }
+
       const [aRes, atRes, rpRes, asgRes] = await Promise.all([
         supabase.from('activities').select('id,title,week_id'),
         supabase.from('attempts').select('id,activity_id,auto_score,manual_score,status,submitted_at'),
