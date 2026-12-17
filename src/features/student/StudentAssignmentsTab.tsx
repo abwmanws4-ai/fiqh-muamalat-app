@@ -3,7 +3,7 @@ import { supabase } from '../../lib/supabase'
 import AssignmentNotification from '../shared/AssignmentNotification'
 import { useAuth } from '../../app/auth-context'
 import SyncStatus from '../../components/SyncStatus'
-import { useOnline } from '../../lib/useOnline'
+import { isNetworkError, reportNetworkError, reportNetworkSuccess, useOnline } from '../../lib/useOnline'
 import { loadSection, saveSection } from '../../lib/userCache'
 
 const card = 'rounded-2xl border border-light-blue bg-white p-5 shadow-sm'
@@ -99,7 +99,7 @@ export default function StudentAssignmentsTab() {
       .eq('published', true)
       .order('created_at', { ascending: false })
 
-    if (asgErr) { if (!cached) setError('تعذّر تحميل التكاليف.'); setLoading(false); return }
+    if (asgErr) { if (isNetworkError(asgErr)) reportNetworkError(); if (!cached) setError('تعذّر تحميل التكاليف.'); setLoading(false); return }
     const asgList = (asgData ?? []) as Assignment[]
     setAssignments(asgList)
 
@@ -140,6 +140,7 @@ export default function StudentAssignmentsTab() {
     }
     // لا نكتب فوق المحفوظ بنتيجة ناقصة
     if (complete) {
+      reportNetworkSuccess()
       setSavedAt(await saveSection<AssignmentsCache>('assignments', meId, {
         assignments: asgList, submissions: nextSubs, retakes: nextRetakes,
       }))

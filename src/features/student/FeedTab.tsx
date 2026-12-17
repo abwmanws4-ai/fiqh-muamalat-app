@@ -3,7 +3,7 @@ import { useAuth } from '../../app/auth-context'
 import { supabase } from '../../lib/supabase'
 
 import SyncStatus from '../../components/SyncStatus'
-import { useOnline } from '../../lib/useOnline'
+import { isNetworkError, reportNetworkError, reportNetworkSuccess, useOnline } from '../../lib/useOnline'
 import { loadSection, saveSection } from '../../lib/userCache'
 
 const BUCKET = 'platform-files'
@@ -201,9 +201,11 @@ export default function FeedTab() {
     ])
 
     if (pRes.error || cRes.error || lRes.error) {
+      if (isNetworkError(pRes.error ?? cRes.error ?? lRes.error)) reportNetworkError()
       if (!cached) setError('تعذّر تحميل بيانات المنصة.')
       setLoading(false); return
     }
+    reportNetworkSuccess()
 
     const postsList = (pRes.data ?? []) as PostRow[]
     const commentsList = (cRes.data ?? []) as CommentRow[]
@@ -265,15 +267,20 @@ export default function FeedTab() {
     const bArr = (bRes.data ?? []) as BestRow[]
     setBest(bArr[0] ?? null)
 
-    const nextStats: StatsRow = {
-      students: ((stRes.data ?? []) as unknown[]).length,
-      lessons: ((lsRes.data ?? []) as unknown[]).length,
-      materials: rawMaterials.length,
-      weeks: ((wkRes.data ?? []) as unknown[]).length,
-      questions: ((qRes.data ?? []) as unknown[]).length,
-      attempts: ((atRes.data ?? []) as unknown[]).length,
-    }
-    setStats(nextStats)
+    const statsOk = !stRes.error && !lsRes.error && !msRes.error && !wkRes.error && !qRes.error && !atRes.error
+    const nextStats: StatsRow = statsOk
+      ? {
+          students: ((stRes.data ?? []) as unknown[]).length,
+          lessons: ((lsRes.data ?? []) as unknown[]).length,
+          materials: rawMaterials.length,
+          weeks: ((wkRes.data ?? []) as unknown[]).length,
+          questions: ((qRes.data ?? []) as unknown[]).length,
+          attempts: ((atRes.data ?? []) as unknown[]).length,
+        }
+      : (cached?.data.stats ?? {
+          students: 0, lessons: 0, materials: 0, weeks: 0, questions: 0, attempts: 0,
+        })
+    if (statsOk) setStats(nextStats)
 
     if (me) {
       setSavedAt(await saveSection<FeedCache>('feed', me, {
@@ -288,7 +295,7 @@ export default function FeedTab() {
   useEffect(() => { void loadAll() }, [loadAll, online])
 
   async function toggleLike(postId: string) {
-    if (!navigator.onLine) { setError('لا يمكن تنفيذ هذا دون إنترنت.'); return }
+    if (!online) { setError('لا يمكن تنفيذ هذا دون إنترنت.'); return }
     if (!supabase || !me) return
     const liked = (likesByPost[postId] ?? []).includes(me)
     if (liked) {
@@ -302,7 +309,7 @@ export default function FeedTab() {
   }
 
   async function addComment(postId: string, text: string) {
-    if (!navigator.onLine) { setError('لا يمكن تنفيذ هذا دون إنترنت.'); return }
+    if (!online) { setError('لا يمكن تنفيذ هذا دون إنترنت.'); return }
     if (!supabase || !me) return
     const t = text.trim(); if (!t) return
     const { error } = await supabase.from('post_comments').insert({ post_id: postId, author_id: me, text: t })
@@ -311,7 +318,7 @@ export default function FeedTab() {
   }
 
   async function deleteComment(id: string) {
-    if (!navigator.onLine) { setError('لا يمكن تنفيذ هذا دون إنترنت.'); return }
+    if (!online) { setError('لا يمكن تنفيذ هذا دون إنترنت.'); return }
     if (!supabase) return
     if (!window.confirm('حذف هذا التعليق؟')) return
     const { error } = await supabase.from('post_comments').delete().eq('id', id)
@@ -319,14 +326,14 @@ export default function FeedTab() {
   }
 
   async function togglePin(p: PostRow) {
-    if (!navigator.onLine) { setError('لا يمكن تنفيذ هذا دون إنترنت.'); return }
+    if (!online) { setError('لا يمكن تنفيذ هذا دون إنترنت.'); return }
     if (!supabase) return
     const { error } = await supabase.from('posts').update({ pinned: !p.pinned }).eq('id', p.id)
     if (error) setError(error.message); else await loadAll()
   }
 
   async function hidePost(p: PostRow) {
-    if (!navigator.onLine) { setError('لا يمكن تنفيذ هذا دون إنترنت.'); return }
+    if (!online) { setError('لا يمكن تنفيذ هذا دون إنترنت.'); return }
     if (!supabase) return
     if (!window.confirm(p.hidden ? 'إظهار المنشور للطلاب؟' : 'إخفاء المنشور عن الطلاب؟')) return
     const { error } = await supabase.from('posts').update({ hidden: !p.hidden }).eq('id', p.id)
@@ -334,7 +341,7 @@ export default function FeedTab() {
   }
 
   async function deletePost(p: PostRow) {
-    if (!navigator.onLine) { setError('لا يمكن تنفيذ هذا دون إنترنت.'); return }
+    if (!online) { setError('لا يمكن تنفيذ هذا دون إنترنت.'); return }
     if (!supabase) return
     if (!window.confirm('حذف المنشور نهائيًا؟ سيُحذف معه كل تعليقاته.')) return
     if (p.attachment_path) await supabase.storage.from(BUCKET).remove([p.attachment_path])
@@ -390,12 +397,16 @@ export default function FeedTab() {
             </p>
           </div>
           {isTeacher && (
-            <button
-              className="rounded-xl bg-white px-5 py-2.5 text-base font-semibold text-primary shadow-sm hover:bg-primary-soft"
-              onClick={() => setShowAdd(!showAdd)}
-            >
-              {showAdd ? 'إلغاء' : '+ منشور جديد'}
-            </button>
+            <div className="flex flex-col items-end gap-1">
+              <button
+                className="rounded-xl bg-white px-5 py-2.5 text-base font-semibold text-primary shadow-sm hover:bg-primary-soft disabled:opacity-60"
+                onClick={() => setShowAdd(!showAdd)}
+                disabled={!online}
+              >
+                {showAdd ? 'إلغاء' : '+ منشور جديد'}
+              </button>
+              {!online && <span className="text-xs text-white/85">يتطلب اتصالًا بالإنترنت</span>}
+            </div>
           )}
         </div>
         <div className="absolute inset-x-0 bottom-0 flex h-1" aria-hidden="true">
@@ -509,6 +520,7 @@ export default function FeedTab() {
       {isTeacher && showAdd && (
         <AddPostForm
           materials={materials}
+          online={online}
           onCreated={async () => { setShowAdd(false); await loadAll() }}
           onCancel={() => setShowAdd(false)}
         />
@@ -530,6 +542,7 @@ export default function FeedTab() {
             likes={likesByPost[p.id] ?? []}
             me={me}
             isTeacher={isTeacher}
+            online={online}
             profilesMap={profilesMap}
             currentProfile={profile}
             linkedMaterial={p.linked_type === 'material' && p.linked_id ? materials.find((m) => m.id === p.linked_id) ?? null : null}
@@ -576,7 +589,7 @@ function StatCard({ label, value, sub, tone }: {
    بطاقة منشور
    ============================================================ */
 function PostCard({
-  post, authorName, authorRole, attachmentUrl, comments, likes, me, isTeacher, profilesMap, currentProfile,
+  post, authorName, authorRole, attachmentUrl, comments, likes, me, isTeacher, online, profilesMap, currentProfile,
   linkedMaterial, onOpenMaterial, onLike, onComment, onDeleteComment, onPin, onHide, onDelete,
 }: {
   post: PostRow
@@ -587,6 +600,7 @@ function PostCard({
   likes: string[]
   me: string
   isTeacher: boolean
+  online: boolean
   profilesMap: Record<string, ProfileLite>
   currentProfile: { id: string; full_name: string; role: string } | null
   linkedMaterial: MaterialWithCtx | null
@@ -664,16 +678,17 @@ function PostCard({
         </div>
 
         {isTeacher && (
-          <div className="mt-3 flex flex-wrap gap-2">
-            <button className={btnOutline + ' !py-1 !text-xs'} onClick={onPin}>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <button className={btnOutline + ' !py-1 !text-xs'} onClick={onPin} disabled={!online}>
               {post.pinned ? '📌 إلغاء التثبيت' : '📌 تثبيت'}
             </button>
-            <button className={btnOutline + ' !py-1 !text-xs'} onClick={onHide}>
+            <button className={btnOutline + ' !py-1 !text-xs'} onClick={onHide} disabled={!online}>
               {post.hidden ? '👁️ إظهار' : '🙈 إخفاء'}
             </button>
-            <button className={btnDanger + ' !py-1 !text-xs'} onClick={onDelete}>
+            <button className={btnDanger + ' !py-1 !text-xs'} onClick={onDelete} disabled={!online}>
               🗑️ حذف
             </button>
+            {!online && <span className="text-xs text-ink-muted">يتطلب اتصالًا بالإنترنت</span>}
           </div>
         )}
 
@@ -746,11 +761,12 @@ function PostCard({
         <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-light-blue/50 pt-3">
           <button
             className={
-              'inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-sm font-semibold transition ' +
+              'inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-sm font-semibold transition disabled:opacity-60 ' +
               (liked
                 ? 'border-error bg-error-soft text-error shadow-sm'
                 : 'border-light-blue bg-white text-ink-muted hover:border-error/40 hover:bg-error-soft/30 hover:text-error')
             }
+            disabled={!online}
             onClick={onLike}
           >
             <span>{liked ? '❤️' : '🤍'}</span>
@@ -765,6 +781,7 @@ function PostCard({
               <span>{comments.length === 0 ? 'تعليق' : comments.length}</span>
             </button>
           )}
+          {!online && <span className="text-xs text-ink-muted">يتطلب اتصالًا بالإنترنت</span>}
           {!post.show_names && !isTeacher && (
             <span className="rounded-full bg-bg px-3 py-1 text-xs text-ink-muted">👤 أسماء مخفية</span>
           )}
@@ -798,7 +815,7 @@ function PostCard({
                     </p>
                   </div>
                   {canDelete && (
-                    <button className="shrink-0 text-xs text-error hover:underline" onClick={() => onDeleteComment(c.id)}>
+                    <button className="shrink-0 text-xs text-error hover:underline disabled:opacity-60" disabled={!online} onClick={() => onDeleteComment(c.id)}>
                       حذف
                     </button>
                   )}
@@ -809,13 +826,15 @@ function PostCard({
             <div className="flex gap-2">
               <input
                 className={input + ' mt-0'}
-                placeholder="اكتب تعليقًا..."
+                placeholder={online ? 'اكتب تعليقًا...' : 'يتطلب اتصالًا بالإنترنت'}
+                disabled={!online}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => { if (e.key === 'Enter') send() }}
               />
-              <button className={btn} onClick={send}>إرسال</button>
+              <button className={btn} onClick={send} disabled={!online}>إرسال</button>
             </div>
+            {!online && <p className="text-xs text-ink-muted">يتطلب اتصالًا بالإنترنت</p>}
           </div>
         )}
       </div>
@@ -826,8 +845,9 @@ function PostCard({
 /* ============================================================
    نموذج إضافة منشور
    ============================================================ */
-function AddPostForm({ materials, onCreated, onCancel }: {
+function AddPostForm({ materials, online, onCreated, onCancel }: {
   materials: MaterialWithCtx[]
+  online: boolean
   onCreated: () => void
   onCancel: () => void
 }) {
@@ -851,6 +871,7 @@ function AddPostForm({ materials, onCreated, onCancel }: {
   }
 
   async function submit() {
+    if (!online) { setErr('يتطلب اتصالًا بالإنترنت.'); return }
     if (!supabase) return
     setErr(null)
 
@@ -976,9 +997,10 @@ function AddPostForm({ materials, onCreated, onCancel }: {
 
       {err && <p className="mt-3 text-sm font-semibold text-error">{err}</p>}
 
-      <div className="mt-5 flex flex-wrap gap-2">
-        <button className={btn} onClick={submit} disabled={busy}>{busy ? 'جارٍ النشر...' : 'نشر'}</button>
+      <div className="mt-5 flex flex-wrap items-center gap-2">
+        <button className={btn} onClick={submit} disabled={busy || !online}>{busy ? 'جارٍ النشر...' : 'نشر'}</button>
         <button className={btnOutline} onClick={onCancel} disabled={busy}>إلغاء</button>
+        {!online && <span className="text-xs text-ink-muted">يتطلب اتصالًا بالإنترنت</span>}
       </div>
     </section>
   )

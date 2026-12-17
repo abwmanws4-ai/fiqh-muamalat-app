@@ -6,7 +6,7 @@ import { MESSAGES_READ_EVENT } from './useUnreadStudentMessages'
 import MessageReactions, { type ReactionRow } from '../shared/MessageReactions'
 
 import SyncStatus from '../../components/SyncStatus'
-import { useOnline } from '../../lib/useOnline'
+import { isNetworkError, reportNetworkError, reportNetworkSuccess, useOnline } from '../../lib/useOnline'
 import { loadSection, saveSection } from '../../lib/userCache'
 
 const BUCKET = 'platform-files'
@@ -139,6 +139,7 @@ export default function StudentMessagesTab() {
     if (!blockRes.error) setIsBlocked(Boolean(blockRes.data))
 
     if (res.error) {
+      if (isNetworkError(res.error)) reportNetworkError()
       if (!cached) notify('error', `تعذّر جلب الرسائل: ${res.error}`)
       if (!silent) setLoading(false)
       return
@@ -178,6 +179,7 @@ export default function StudentMessagesTab() {
       }
     }
 
+    reportNetworkSuccess()
     setSavedAt(await saveSection<MessagesCache>('messages', meId, {
       messages: rows,
       reactions: nextReactions,
