@@ -5,6 +5,16 @@ import { supabase } from '../../lib/supabase'
 import SyncStatus from '../../components/SyncStatus'
 import { isNetworkError, reportNetworkError, reportNetworkSuccess, useOnline } from '../../lib/useOnline'
 import { loadSection, saveSection } from '../../lib/userCache'
+import {
+  OUTBOX_CHANGED_EVENT,
+  enqueueOutbox,
+  flushOutbox,
+  getOutbox,
+  isPrimaryKeyDuplicate,
+  removeOutboxItem,
+  retryOutboxItem,
+  type OutboxCommentItem,
+} from '../../lib/outbox'
 
 const BUCKET = 'platform-files'
 const CURRICULUM_BUCKET = 'course-files'
@@ -150,6 +160,7 @@ export default function FeedTab() {
   const [showAdd, setShowAdd] = useState(false)
   const online = useOnline()
   const [savedAt, setSavedAt] = useState<number | null>(null)
+  const [outboxComments, setOutboxComments] = useState<OutboxCommentItem[]>([])
 
   interface FeedCache {
     posts: PostRow[]; comments: CommentRow[]; likesByPost: Record<string, string[]>
@@ -292,7 +303,26 @@ export default function FeedTab() {
     setLoading(false)
   }, [me])
 
-  useEffect(() => { void loadAll() }, [loadAll, online])
+    const refreshOutbox = useCallback(async () => {
+    if (!me) return
+    const items = await getOutbox(me)
+    setOutboxComments(items.filter((x): x is OutboxCommentItem => x.type === 'comment'))
+  }, [me])
+
+  useEffect(() => {
+    void refreshOutbox()
+    const onChanged = () => {
+      void refreshOutbox()
+      if (navigator.onLine) void loadAll()
+    }
+    window.addEventListener(OUTBOX_CHANGED_EVENT, onChanged)
+    return () => window.removeEventListener(OUTBOX_CHANGED_EVENT, onChanged)
+  }, [refreshOutbox, loadAll])
+
+  useEffect(() => {
+    void loadAll()
+    if (online && me) void flushOutbox(me)
+  }, [loadAll, online, me])
 
   async function toggleLike(postId: string) {
     if (!online) { setError('لا يمكن تنفيذ هذا دون إنترنت.'); return }
@@ -309,11 +339,39 @@ export default function FeedTab() {
   }
 
   async function addComment(postId: string, text: string) {
-    if (!online) { setError('لا يمكن تنفيذ هذا دون إنترنت.'); return }
     if (!supabase || !me) return
     const t = text.trim(); if (!t) return
-    const { error } = await supabase.from('post_comments').insert({ post_id: postId, author_id: me, text: t })
-    if (error) { setError(error.message); return }
+    const cid = crypto.randomUUID()
+    if (!online) {
+      await enqueueOutbox(me, {
+        id: cid,
+        type: 'comment',
+        postId,
+        authorId: me,
+        text: t,
+        createdAt: new Date().toISOString(),
+        status: 'pending',
+      })
+      return
+    }
+    const { error } = await supabase.from('post_comments').insert({ id: cid, post_id: postId, author_id: me, text: t })
+    if (error && !isPrimaryKeyDuplicate(error)) {
+      if (isNetworkError(error) || !navigator.onLine) {
+        reportNetworkError()
+        await enqueueOutbox(me, {
+          id: cid,
+          type: 'comment',
+          postId,
+          authorId: me,
+          text: t,
+          createdAt: new Date().toISOString(),
+          status: 'pending',
+        })
+        return
+      }
+      setError(error.message)
+      return
+    }
     await loadAll()
   }
 
@@ -538,7 +596,25 @@ export default function FeedTab() {
             authorName={profilesMap[p.author_id]?.full_name ?? (p.author_id === me ? (profile?.full_name ?? '—') : '—')}
             authorRole={profilesMap[p.author_id]?.role ?? (p.author_id === me ? (profile?.role ?? 'student') : 'student')}
             attachmentUrl={signedUrls[p.id] ?? null}
-            comments={comments.filter((c) => c.post_id === p.id)}
+            comments={(() => {
+              const serverList = comments.filter((c) => c.post_id === p.id)
+              const serverIds = new Set(serverList.map((c) => c.id))
+              const queued = outboxComments
+                .filter((o) => o.postId === p.id && !serverIds.has(o.id))
+                .map((o) => ({
+                  id: o.id,
+                  post_id: o.postId,
+                  author_id: o.authorId,
+                  text: o.text,
+                  hidden: false,
+                  created_at: o.createdAt,
+                  _outboxStatus: o.status,
+                  _outboxError: o.error,
+                }))
+              return [...serverList, ...queued]
+            })()}
+            onRetryComment={(id) => void retryOutboxItem(me, id)}
+            onRemoveOutboxComment={(id) => void removeOutboxItem(me, id)}
             likes={likesByPost[p.id] ?? []}
             me={me}
             isTeacher={isTeacher}
@@ -588,15 +664,19 @@ function StatCard({ label, value, sub, tone }: {
 /* ============================================================
    بطاقة منشور
    ============================================================ */
+type DisplayComment = CommentRow & { _outboxStatus?: 'pending' | 'failed'; _outboxError?: string }
+
 function PostCard({
-  post, authorName, authorRole, attachmentUrl, comments, likes, me, isTeacher, online, profilesMap, currentProfile,
+  post, authorName, authorRole, attachmentUrl, comments, onRetryComment, onRemoveOutboxComment, likes, me, isTeacher, online, profilesMap, currentProfile,
   linkedMaterial, onOpenMaterial, onLike, onComment, onDeleteComment, onPin, onHide, onDelete,
 }: {
   post: PostRow
   authorName: string
   authorRole: 'teacher' | 'student'
   attachmentUrl: string | null
-  comments: CommentRow[]
+  comments: DisplayComment[]
+  onRetryComment: (id: string) => void
+  onRemoveOutboxComment: (id: string) => void
   likes: string[]
   me: string
   isTeacher: boolean
@@ -809,12 +889,25 @@ function PostCard({
                         <span className="rounded bg-gradient-to-l from-secondary to-secondary-hover px-1.5 py-0.5 text-[10px] font-bold text-white">✓ أستاذ</span>
                       )}
                       <span className="text-xs text-ink-muted">{timeAgo(c.created_at)}</span>
+                      {c._outboxStatus === 'pending' && (
+                        <span className="rounded-full bg-warning-soft px-2 py-0.5 text-[10px] font-bold text-ink ring-1 ring-warning">⏳ لم يُرسل بعد</span>
+                      )}
+                      {c._outboxStatus === 'failed' && (
+                        <span className="rounded-full bg-error-soft px-2 py-0.5 text-[10px] font-bold text-error">❌ فشل</span>
+                      )}
                     </div>
                     <p className="mt-1 whitespace-pre-wrap break-words text-sm leading-7 text-ink">
                       {renderWithLinks(c.text)}
                     </p>
+                    {c._outboxStatus === 'failed' && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-error">
+                        <span>{c._outboxError || 'تعذّر الإرسال'}</span>
+                        <button type="button" disabled={!online} onClick={() => onRetryComment(c.id)} className="rounded bg-primary px-2 py-0.5 font-bold text-white disabled:opacity-50">إعادة</button>
+                        <button type="button" onClick={() => onRemoveOutboxComment(c.id)} className="rounded border border-error bg-white px-2 py-0.5 font-bold text-error">حذف</button>
+                      </div>
+                    )}
                   </div>
-                  {canDelete && (
+                  {canDelete && !c._outboxStatus && (
                     <button className="shrink-0 text-xs text-error hover:underline disabled:opacity-60" disabled={!online} onClick={() => onDeleteComment(c.id)}>
                       حذف
                     </button>
@@ -826,15 +919,14 @@ function PostCard({
             <div className="flex gap-2">
               <input
                 className={input + ' mt-0'}
-                placeholder={online ? 'اكتب تعليقًا...' : 'يتطلب اتصالًا بالإنترنت'}
-                disabled={!online}
+                placeholder={online ? 'اكتب تعليقًا...' : 'اكتب تعليقًا (سيُرسل عند عودة الاتصال)...'}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => { if (e.key === 'Enter') send() }}
               />
-              <button className={btn} onClick={send} disabled={!online}>إرسال</button>
+              <button className={btn} onClick={send}>{online ? 'إرسال' : '⏳ حفظ'}</button>
             </div>
-            {!online && <p className="text-xs text-ink-muted">يتطلب اتصالًا بالإنترنت</p>}
+            {!online && <p className="text-xs text-ink-muted">سيُحفظ تعليقك ويُرسل تلقائيًا عند عودة الاتصال.</p>}
           </div>
         )}
       </div>

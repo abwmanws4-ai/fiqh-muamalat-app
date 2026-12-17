@@ -8,6 +8,16 @@ import MessageReactions, { type ReactionRow } from '../shared/MessageReactions'
 import SyncStatus from '../../components/SyncStatus'
 import { isNetworkError, reportNetworkError, reportNetworkSuccess, useOnline } from '../../lib/useOnline'
 import { loadSection, saveSection } from '../../lib/userCache'
+import {
+  OUTBOX_CHANGED_EVENT,
+  enqueueOutbox,
+  flushOutbox,
+  getOutbox,
+  isPrimaryKeyDuplicate,
+  removeOutboxItem,
+  retryOutboxItem,
+  type OutboxMessageItem,
+} from '../../lib/outbox'
 
 const BUCKET = 'platform-files'
 
@@ -102,6 +112,7 @@ export default function StudentMessagesTab() {
   const [busy, setBusy] = useState(false)
   const online = useOnline()
   const [savedAt, setSavedAt] = useState<number | null>(null)
+  const [outboxMsgs, setOutboxMsgs] = useState<OutboxMessageItem[]>([])
 
   const notify = useCallback((type: 'success' | 'error', text: string) => {
     setNotice({ type, text })
@@ -201,9 +212,26 @@ export default function StudentMessagesTab() {
     window.dispatchEvent(new Event(MESSAGES_READ_EVENT))
   }, [meId, notify])
 
+  const refreshOutbox = useCallback(async () => {
+    if (!meId) return
+    const items = await getOutbox(meId)
+    setOutboxMsgs(items.filter((x): x is OutboxMessageItem => x.type === 'new_message' || x.type === 'reply'))
+  }, [meId])
+
+  useEffect(() => {
+    void refreshOutbox()
+    const onChanged = () => {
+      void refreshOutbox()
+      if (navigator.onLine) void load(true)
+    }
+    window.addEventListener(OUTBOX_CHANGED_EVENT, onChanged)
+    return () => window.removeEventListener(OUTBOX_CHANGED_EVENT, onChanged)
+  }, [refreshOutbox, load])
+
   useEffect(() => {
     void load(false)
-  }, [load, online])
+    if (online && meId) void flushOutbox(meId)
+  }, [load, online, meId])
 
   const reactionsByMsg = useMemo(() => {
     const map = new Map<string, ReactionRow[]>()
@@ -215,15 +243,38 @@ export default function StudentMessagesTab() {
     return map
   }, [reactions])
 
+  type DisplayMessage = Message & { _outboxStatus?: 'pending' | 'failed'; _outboxError?: string }
+
+  const mergedMessages = useMemo<DisplayMessage[]>(() => {
+    const serverIds = new Set(messages.map((m) => m.id))
+    const pendingAsMsgs: DisplayMessage[] = outboxMsgs
+      .filter((o) => !serverIds.has(o.id))
+      .map((o) => ({
+        id: o.id,
+        sender_id: o.senderId,
+        recipient_id: o.recipientId,
+        parent_id: o.parentId,
+        subject: o.subject,
+        body: o.body,
+        attachment_path: null,
+        read_at: null,
+        created_at: o.createdAt,
+        _outboxStatus: o.status,
+        _outboxError: o.error,
+      }))
+      .reverse()
+    return [...pendingAsMsgs, ...messages]
+  }, [messages, outboxMsgs])
+
   const filteredMessages = useMemo(() => {
     const q = normAr(searchQuery)
-    if (!q) return messages
-    return messages.filter((m) => {
+    if (!q) return mergedMessages
+    return mergedMessages.filter((m) => {
       const sender = m.sender_id === meId ? 'أنت' : m.profiles_sender?.full_name || 'الأستاذ'
       const hay = normAr(`${sender} ${m.subject ?? ''} ${m.body}`)
       return hay.includes(q)
     })
-  }, [messages, searchQuery, meId])
+  }, [mergedMessages, searchQuery, meId])
 
   function toggleCard(id: string) {
     setOpenCards((prev) => {
@@ -289,15 +340,42 @@ export default function StudentMessagesTab() {
   async function sendNewMessage() {
     if (!supabase || !meId) return
     if (!teacherId) {
-      notify('error', 'تعذّر تحديد حساب الأستاذ حالياً. حاول تحديث الصفحة.')
+      notify('error', 'تعذّر تحديد حساب الأستاذ حالياً. افتح القسم والإنترنت متصل مرة واحدة.')
       return
     }
     if (!newBody.trim() && !newFile) {
       notify('error', 'اكتب نص الرسالة أو أرفق صورة/ملفاً.')
       return
     }
-    setBusy(true)
+    if (newFile && !online) {
+      notify('error', 'إرسال المرفقات يتطلب اتصالًا بالإنترنت.')
+      return
+    }
 
+    const msgId = crypto.randomUUID()
+    const subjectVal = newSubject.trim() || null
+    const bodyVal = newBody.trim() || 'مرفق'
+
+    if (!online) {
+      await enqueueOutbox(meId, {
+        id: msgId,
+        type: 'new_message',
+        senderId: meId,
+        recipientId: teacherId,
+        parentId: null,
+        subject: subjectVal,
+        body: bodyVal,
+        createdAt: new Date().toISOString(),
+        status: 'pending',
+      })
+      setNewSubject('')
+      setNewBody('')
+      setComposerOpen(false)
+      notify('success', '⏳ حُفظت رسالتك وستُرسل تلقائيًا عند عودة الاتصال.')
+      return
+    }
+
+    setBusy(true)
     let path: string | null = null
     if (newFile) {
       const ext = newFile.name.includes('.') ? newFile.name.split('.').pop() : 'bin'
@@ -311,14 +389,35 @@ export default function StudentMessagesTab() {
     }
 
     const { error } = await supabase.from('messages').insert({
+      id: msgId,
       sender_id: meId,
       recipient_id: teacherId,
-      subject: newSubject.trim() || null,
-      body: newBody.trim() || 'مرفق',
+      subject: subjectVal,
+      body: bodyVal,
       attachment_path: path,
     })
 
-    if (error) {
+    if (error && !isPrimaryKeyDuplicate(error)) {
+      if (!path && (isNetworkError(error) || !navigator.onLine)) {
+        reportNetworkError()
+        await enqueueOutbox(meId, {
+          id: msgId,
+          type: 'new_message',
+          senderId: meId,
+          recipientId: teacherId,
+          parentId: null,
+          subject: subjectVal,
+          body: bodyVal,
+          createdAt: new Date().toISOString(),
+          status: 'pending',
+        })
+        setNewSubject('')
+        setNewBody('')
+        setComposerOpen(false)
+        setBusy(false)
+        notify('success', '⏳ انقطع الاتصال؛ حُفظت رسالتك وستُرسل تلقائيًا عند عودته.')
+        return
+      }
       if (path) await supabase.storage.from(BUCKET).remove([path])
       notify('error', `فشل إرسال الرسالة: ${error.message}`)
       setBusy(false)
@@ -341,8 +440,35 @@ export default function StudentMessagesTab() {
       notify('error', 'اكتب نص الرد أو أرفق ملفاً.')
       return
     }
-    setBusy(true)
+    if (replyFile && !online) {
+      notify('error', 'إرسال المرفقات يتطلب اتصالًا بالإنترنت.')
+      return
+    }
 
+    const replyId = crypto.randomUUID()
+    const recipient = replyingTo.sender_id === meId ? teacherId : replyingTo.sender_id
+    const subjectVal = replyingTo.subject ? `رد: ${replyingTo.subject.replace(/^رد:\s*/, '')}` : null
+    const bodyVal = replyBody.trim() || 'مرفق'
+
+    if (!online) {
+      await enqueueOutbox(meId, {
+        id: replyId,
+        type: 'reply',
+        senderId: meId,
+        recipientId: recipient,
+        parentId: replyingTo.id,
+        subject: subjectVal,
+        body: bodyVal,
+        createdAt: new Date().toISOString(),
+        status: 'pending',
+      })
+      setReplyingTo(null)
+      setReplyBody('')
+      notify('success', '⏳ حُفظ ردّك وسيُرسل تلقائيًا عند عودة الاتصال.')
+      return
+    }
+
+    setBusy(true)
     let path: string | null = null
     if (replyFile) {
       const ext = replyFile.name.includes('.') ? replyFile.name.split('.').pop() : 'bin'
@@ -356,15 +482,34 @@ export default function StudentMessagesTab() {
     }
 
     const { error } = await supabase.from('messages').insert({
+      id: replyId,
       sender_id: meId,
-      recipient_id: replyingTo.sender_id === meId ? teacherId : replyingTo.sender_id,
+      recipient_id: recipient,
       parent_id: replyingTo.id,
-      subject: replyingTo.subject ? `رد: ${replyingTo.subject.replace(/^رد:\s*/, '')}` : null,
-      body: replyBody.trim() || 'مرفق',
+      subject: subjectVal,
+      body: bodyVal,
       attachment_path: path,
     })
     setBusy(false)
-    if (error) {
+    if (error && !isPrimaryKeyDuplicate(error)) {
+      if (!path && (isNetworkError(error) || !navigator.onLine)) {
+        reportNetworkError()
+        await enqueueOutbox(meId, {
+          id: replyId,
+          type: 'reply',
+          senderId: meId,
+          recipientId: recipient,
+          parentId: replyingTo.id,
+          subject: subjectVal,
+          body: bodyVal,
+          createdAt: new Date().toISOString(),
+          status: 'pending',
+        })
+        setReplyingTo(null)
+        setReplyBody('')
+        notify('success', '⏳ انقطع الاتصال؛ حُفظ ردّك وسيُرسل تلقائيًا عند عودته.')
+        return
+      }
       if (path) await supabase.storage.from(BUCKET).remove([path])
       notify('error', `فشل إرسال الرد: ${error.message}`)
       return
@@ -463,11 +608,13 @@ export default function StudentMessagesTab() {
                 type="file"
                 accept="image/jpeg,image/png,image/webp,.pdf"
                 className={input}
+                disabled={!online}
                 onChange={(e) => setNewFile(e.target.files?.[0] ?? null)}
               />
+              {!online && <p className="mt-1 text-xs text-ink-muted">إرفاق الملفات يتطلب اتصالًا بالإنترنت — يمكنك إرسال رسالة نصية الآن وستُرسل تلقائيًا عند عودة الاتصال.</p>}
             </div>
-            <button type="button" className={btn} onClick={() => void sendNewMessage()} disabled={busy || !online}>
-              {busy ? 'جارٍ الإرسال...' : 'إرسال إلى الأستاذ'}
+            <button type="button" className={btn} onClick={() => void sendNewMessage()} disabled={busy || (Boolean(newFile) && !online)}>
+              {busy ? 'جارٍ الإرسال...' : (online ? 'إرسال إلى الأستاذ' : '⏳ حفظ للإرسال عند الاتصال')}
             </button>
           </div>
         </section>
@@ -512,8 +659,9 @@ export default function StudentMessagesTab() {
               const isMine = m.sender_id === meId
               const isNew = newIds.has(m.id)
               const isOpen = openCards.has(m.id)
-              const canEdit = isMine && !m.read_at
-              const repliesAllowed = m.allow_replies !== false
+              const isQueued = Boolean(m._outboxStatus)
+              const canEdit = isMine && !m.read_at && !isQueued
+              const repliesAllowed = m.allow_replies !== false && !isQueued
               const reactionsAllowed = m.allow_reactions !== false
 
               return (
@@ -556,6 +704,12 @@ export default function StudentMessagesTab() {
                         )}
                         {m.attachment_path && (
                           <span className="rounded-full bg-bg px-2 py-0.5 text-[11px] font-semibold text-ink-muted">📎 مرفق</span>
+                        )}
+                        {m._outboxStatus === 'pending' && (
+                          <span className="rounded-full bg-warning-soft px-2 py-0.5 text-[11px] font-bold text-ink ring-1 ring-warning">⏳ لم تُرسل بعد</span>
+                        )}
+                        {m._outboxStatus === 'failed' && (
+                          <span className="rounded-full bg-error-soft px-2 py-0.5 text-[11px] font-bold text-error">❌ فشل الإرسال</span>
                         )}
                       </div>
                       {!isOpen && (
@@ -608,6 +762,27 @@ export default function StudentMessagesTab() {
                         <p className="whitespace-pre-wrap text-sm leading-relaxed text-ink">{m.body}</p>
                       )}
 
+                      {m._outboxStatus === 'failed' && (
+                        <div className="mt-2 flex flex-wrap items-center gap-2 rounded-lg bg-error-soft p-2.5 text-xs text-error">
+                          <span className="font-semibold">فشل الإرسال: {m._outboxError || 'خطأ دائم'}</span>
+                          <button
+                            type="button"
+                            disabled={!online}
+                            onClick={() => void retryOutboxItem(meId, m.id)}
+                            className="rounded-md bg-primary px-2.5 py-1 font-bold text-white disabled:opacity-50"
+                          >
+                            إعادة
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void removeOutboxItem(meId, m.id)}
+                            className="rounded-md border border-error bg-white px-2.5 py-1 font-bold text-error"
+                          >
+                            حذف
+                          </button>
+                        </div>
+                      )}
+
                       {m.attachment_path && (
                         <button
                           type="button"
@@ -637,7 +812,9 @@ export default function StudentMessagesTab() {
                           {canEdit && editingId !== m.id && (
                             <button
                               type="button"
-                              className="text-xs font-bold text-primary hover:underline"
+                              disabled={!online}
+                              title={!online ? 'يتطلب اتصالًا بالإنترنت' : undefined}
+                              className="text-xs font-bold text-primary hover:underline disabled:opacity-50"
                               onClick={() => {
                                 setEditingId(m.id)
                                 setEditBody(m.body)
@@ -681,12 +858,14 @@ export default function StudentMessagesTab() {
                             key={replyFileKey}
                             type="file"
                             accept="image/jpeg,image/png,image/webp,.pdf"
-                            className="mt-2 block w-full text-xs text-ink-muted"
+                            disabled={!online}
+                            className="mt-2 block w-full text-xs text-ink-muted disabled:opacity-50"
                             onChange={(e) => setReplyFile(e.target.files?.[0] ?? null)}
                           />
+                          {!online && <p className="mt-1 text-xs text-ink-muted">المرفقات تتطلب إنترنت؛ الرد النصي يُحفظ ويُرسل عند عودة الاتصال.</p>}
                           <div className="mt-2 flex items-center gap-3">
-                            <button type="button" className={btn} onClick={() => void sendReply()} disabled={busy || !online}>
-                              {busy ? 'جارٍ الإرسال...' : 'إرسال الرد'}
+                            <button type="button" className={btn} onClick={() => void sendReply()} disabled={busy || (Boolean(replyFile) && !online)}>
+                              {busy ? 'جارٍ الإرسال...' : (online ? 'إرسال الرد' : '⏳ حفظ الرد للإرسال لاحقًا')}
                             </button>
                             <button
                               type="button"

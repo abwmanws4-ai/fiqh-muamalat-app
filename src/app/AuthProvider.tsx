@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { isAuthRetryableFetchError, type Session } from '@supabase/supabase-js'
 import { supabase } from '../lib/supabase'
 import { forgetProfile, readProfile, rememberProfile, removeStoredSession } from '../lib/offlineAuth'
+import { flushOutbox, getPendingOutboxCount } from '../lib/outbox'
 import { arabicAuthError } from '../lib/authErrors'
 import type { Profile } from '../types'
 import { AuthContext } from './auth-context'
@@ -160,20 +161,46 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [profile],
   )
 
-  const signOut = useCallback(async () => {
-    if (!supabase) return
-    if (navigator.onLine) await supabase.auth.signOut()
-    // دون إنترنت قد تبقى الجلسة مخزّنة، فنحذفها يدويًا في كل الأحوال
-    removeStoredSession()
-    setSession(null)
-    forget()
-  }, [forget])
-
   // الملف يُعدّ صالحًا فقط إن كان لمستخدم الجلسة الحالية.
   // دون جلسة (انتهت صلاحيتها ولا إنترنت) تُستخدم النسخة المحلية
   const currentProfile = userId
     ? [profile, cachedProfile].find((p) => p?.id === userId) ?? null
     : cachedProfile
+
+  // تفريغ طابور الإرسال المؤجل عند فتح التطبيق، وعودة الاتصال، واستئناف التطبيق
+  const activeUid = currentProfile?.id ?? null
+  useEffect(() => {
+    if (!activeUid) return
+    const runFlush = () => { void flushOutbox(activeUid) }
+    runFlush()
+    const onVis = () => { if (document.visibilityState === 'visible') runFlush() }
+    window.addEventListener('online', runFlush)
+    window.addEventListener('focus', runFlush)
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      window.removeEventListener('online', runFlush)
+      window.removeEventListener('focus', runFlush)
+      document.removeEventListener('visibilitychange', onVis)
+    }
+  }, [activeUid])
+
+  const signOut = useCallback(async () => {
+    if (!supabase) return
+    if (activeUid) {
+      const pending = await getPendingOutboxCount(activeUid)
+      if (pending > 0) {
+        const ok = window.confirm(
+          `لديك ${pending} عنصر/عناصر لم تُرسل بعد في طابور الإرسال المؤجل. تسجيل الخروج سيحذفها نهائيًا. هل تريد المتابعة؟`
+        )
+        if (!ok) return
+      }
+    }
+    if (navigator.onLine) await supabase.auth.signOut()
+    // دون إنترنت قد تبقى الجلسة مخزّنة، فنحذفها يدويًا في كل الأحوال
+    removeStoredSession()
+    setSession(null)
+    forget()
+  }, [forget, activeUid])
   const loading = currentProfile === null && (sessionLoading || userId !== null)
 
   return (
