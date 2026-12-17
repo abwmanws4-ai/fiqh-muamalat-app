@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { applyUpdate, checkForUpdate, markAppReady, NATIVE_LEVEL, type UpdateInfo } from '../lib/liveUpdate'
+import { applyUpdate, checkForUpdate, markAppReady, NATIVE_LEVEL, updateChannel, type UpdateInfo } from '../lib/liveUpdate'
 
 export default function UpdateBanner() {
   const [info, setInfo] = useState<UpdateInfo | null>(null)
@@ -38,7 +38,7 @@ export default function UpdateBanner() {
   return (
     <div className="fixed inset-x-3 bottom-3 z-[60] flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary bg-white p-3 text-sm font-semibold text-ink shadow-2xl">
       <span>
-        {needsApk ? 'يوجد إصدار جديد يحتاج إلى تثبيت APK من الأستاذ.' : failed ? 'تعذّر التحديث، حاول مرة أخرى.' : 'يوجد تحديث جديد للتطبيق.'}
+        {needsApk ? 'يوجد إصدار جديد يحتاج إلى تثبيت APK من الأستاذ.' : failed ? 'تعذّر التحديث، حاول مرة أخرى.' : updateChannel() === 'beta' ? 'تحديث تجريبي (لجهاز الأستاذ).' : 'يوجد تحديث جديد للتطبيق.'}
       </span>
       {!needsApk && (
         <button type="button" disabled={busy} onClick={() => void install()} className="rounded-lg bg-primary px-4 py-2 text-white disabled:opacity-60">

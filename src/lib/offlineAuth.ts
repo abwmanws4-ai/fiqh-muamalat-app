@@ -14,6 +14,8 @@ export function readProfile(): Profile | null {
 
 export function rememberProfile(profile: Profile): void {
   try {
+    // الجهاز الذي دخل منه الأستاذ يصير جهاز تجربة للتحديثات، ويبقى كذلك بعد تسجيل الخروج
+    if (profile.role === 'teacher') localStorage.setItem('fiqh_tester_device', '1')
     localStorage.setItem(KEY, JSON.stringify(profile))
   } catch {
     // تجاهل

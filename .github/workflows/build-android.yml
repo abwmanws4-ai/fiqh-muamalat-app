@@ -4,6 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [ main, master ]
+    paths-ignore: ['**.md']
 
 jobs:
   build-apk:
@@ -73,7 +74,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish live update
+      - name: Publish trial update
         if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -82,7 +83,7 @@ jobs:
           (cd dist && zip -qr "../$ZIP" .)
           SUM=$(sha256sum "$ZIP" | cut -d' ' -f1)
           LEVEL=$(sed -n 's/^export const NATIVE_LEVEL = \([0-9]*\).*/\1/p' src/lib/liveUpdate.ts)
-          printf '{"build":%s,"native":%s,"url":"https://github.com/%s/releases/download/live/%s","checksum":"%s"}' \
+          printf '{"build":%s,"native":%s,"url":"https://github.com/%s/releases/download/beta/%s","checksum":"%s"}' \
             "${{ github.run_number }}" "$LEVEL" "$GITHUB_REPOSITORY" "$ZIP" "$SUM" > update.json
-          gh release view live >/dev/null 2>&1 || gh release create live --prerelease --title "Live update" --notes "Web bundle for in-app updates"
-          gh release upload live "$ZIP" update.json --clobber
+          gh release view beta >/dev/null 2>&1 || gh release create beta --prerelease --title "Trial update" --notes "Not yet approved for students"
+          gh release upload beta "$ZIP" update.json --clobber

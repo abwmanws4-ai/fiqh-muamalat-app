@@ -1,0 +1,22 @@
+name: Approve update for students
+
+on:
+  push:
+    tags: ['promote-*']
+  workflow_dispatch:
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Copy trial manifest to students channel
+        run: |
+          gh release download beta --pattern update.json
+          cat update.json
+          gh release view live >/dev/null 2>&1 || gh release create live --prerelease --title "Live update" --notes "Web bundle for in-app updates"
+          gh release upload live update.json --clobber
